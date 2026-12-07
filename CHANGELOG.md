@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4 development candidate
+
+- Added Discord browser sign-in with email on Discord's site, PKCE, a local callback and a manual callback for a browser on another device.
+- Added OAuth2 access token sign-in, identity, server memberships and access-token renewal where supported.
+- Kept bot-token login available for chat.
+- Made the main window adapt to desktop size and narrow layouts, with a 460×360 minimum.
+
 ## 0.3 development candidate
 
 - Added native server, channel, chat and member panels with dark, light and classic themes.

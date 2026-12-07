@@ -22,7 +22,7 @@ peer=$!
 trap 'kill "$peer" 2>/dev/null || true; wait "$peer" 2>/dev/null || true' EXIT
 for ((attempt=0;attempt<100;attempt++)); do [[ ! -s "$fixture/port" ]] || break; sleep 0.05; done
 [[ -s "$fixture/port" ]]
-read -r port expired_port stalled_port cross_port gateway_port file_port < <(node -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(p.valid,p.expired,p.stalled,p.cross,p.gateway,p.files)' "$fixture/port")
+read -r port expired_port stalled_port cross_port gateway_port file_port oauth_port < <(node -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(p.valid,p.expired,p.stalled,p.cross,p.gateway,p.files,p.oauth)' "$fixture/port")
 timeout 60s wine dist/release/RetroCord.exe --self-test
 timeout 30s wine dist/debug/RetroCord.exe --self-test
 # Absolute Unix paths must be converted for the test executable's Windows CRT.
@@ -53,4 +53,5 @@ timeout 30s wine build/tests/tls-probe.exe --files "$file_port" "$ca"
 timeout 30s wine build/tests/core-test.exe
 timeout 30s wine build/tests/ui-test.exe
 timeout 30s wine build/tests/ui-test.exe --preview
+timeout 30s wine build/tests/ui-test.exe --oauth "$oauth_port" "$ca"
 echo 'Wine transport and UI tests passed (not an XP/7 operating-system test).'

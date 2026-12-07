@@ -93,14 +93,7 @@ static void guildpath(char *path, PC id, PC suffix) {
   cat(path, id, 256);
   cat(path, suffix, 256);
 }
-static bool load_guilds(PC token, bool next = false) {
-  char path[256] = "/api/v10/users/@me/guilds?limit=200";
-  if (next && guild_after[0]) {
-    cat(path, "&after=", 256);
-    cat(path, guild_after, 256);
-  }
-  if (!discord(path, token, 0))
-    return false;
+static bool parse_guilds() {
   if (!jinit(raw) || jt[0].type != '[') {
     err(L"Invalid server list.");
     return false;
@@ -120,8 +113,20 @@ static bool load_guilds(PC token, bool next = false) {
   guild_count = n;
   guild_more = n == 200;
   cp(guild_after, n ? guilds[n - 1].id : "", 32);
-  err(n ? L"Select a server to load its channels."
-        : L"This bot is not in any servers.");
+  return true;
+}
+static bool load_guilds(PC token, bool next = false) {
+  char path[256] = "/api/v10/users/@me/guilds?limit=200";
+  if (next && guild_after[0]) {
+    cat(path, "&after=", 256);
+    cat(path, guild_after, 256);
+  }
+  if (!discord(path, token, 0))
+    return false;
+  if (!parse_guilds())
+    return false;
+  err(guild_count ? L"Select a server to load its channels."
+                  : L"This bot is not in any servers.");
   return true;
 }
 static bool text_channel(int type) {

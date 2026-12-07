@@ -1,5 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
+#include <string>
+#include "../src/oauth_protocol.hpp"
 #include <cstdio>
 #include <cwchar>
 #include <cstring>
@@ -52,14 +55,208 @@ static bool wait_text(HWND control, const wchar_t *text) {
       return 1;                                                                \
     }                                                                          \
   } while (0)
+static RECT client_bounds(HWND app, HWND child) {
+  RECT bounds = {};
+  if (GetWindowRect(child, &bounds))
+    MapWindowPoints(HWND_DESKTOP, app, reinterpret_cast<POINT *>(&bounds), 2);
+  return bounds;
+}
+
+static bool fits(HWND app, HWND child) {
+  if (!IsWindowVisible(child))
+    return false;
+  RECT bounds = client_bounds(app, child), client = {};
+  return GetClientRect(app, &client) && bounds.left >= 0 && bounds.top >= 0 &&
+         bounds.right > bounds.left && bounds.bottom > bounds.top &&
+         bounds.right <= client.right && bounds.bottom <= client.bottom;
+}
+
+static bool resize(HWND app, int width, int height) {
+  RECT r;
+  return SetWindowPos(app, 0, 0, 0, width, height,
+                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) &&
+         GetWindowRect(app, &r) && r.right - r.left == width &&
+         r.bottom - r.top == height;
+}
+
+static int resize_chat(HWND app, HWND chat, HWND compose) {
+  HWND send = GetDlgItem(app, 109), servers = GetDlgItem(app, 120),
+       channels = GetDlgItem(app, 121), members = GetDlgItem(app, 122);
+  CHECK(SetWindowTextW(compose, L"Draft survives resizing"));
+  CHECK(resize(app, 460, 360));
+  CHECK(fits(app, chat) && fits(app, compose) && fits(app, send));
+  CHECK(fits(app, servers) && fits(app, channels));
+  RECT compact_chat = client_bounds(app, chat);
+  RECT compact_servers = client_bounds(app, servers);
+  RECT compact_channels = client_bounds(app, channels);
+  CHECK(compact_servers.left == compact_channels.left);
+  CHECK(compact_servers.bottom <= compact_channels.top);
+  CHECK(compact_chat.right - compact_chat.left >= 225);
+  CHECK(!IsWindowVisible(members));
+  CHECK(IsWindowEnabled(compose) &&
+        contains(compose, L"Draft survives resizing"));
+
+  CHECK(resize(app, 840, 560));
+  CHECK(fits(app, chat) && fits(app, compose) && fits(app, send));
+  CHECK(fits(app, servers) && fits(app, channels) && fits(app, members));
+  RECT wide_chat = client_bounds(app, chat);
+  RECT wide_servers = client_bounds(app, servers);
+  RECT wide_channels = client_bounds(app, channels);
+  CHECK(wide_servers.right < wide_channels.left);
+  CHECK(wide_chat.right - wide_chat.left >
+        compact_chat.right - compact_chat.left);
+  CHECK(wide_chat.bottom - wide_chat.top >
+        compact_chat.bottom - compact_chat.top);
+  CHECK(contains(compose, L"Draft survives resizing"));
+
+  ShowWindow(app, SW_MAXIMIZE);
+  CHECK(IsZoomed(app) && fits(app, chat) && fits(app, compose) &&
+        fits(app, send));
+  ShowWindow(app, SW_RESTORE);
+  CHECK(!IsZoomed(app) && fits(app, compose));
+  CHECK(contains(compose, L"Draft survives resizing"));
+  CHECK(resize(app, 640, 480));
+  CHECK(SetWindowTextW(compose, L""));
+  std::puts("Native UI: compact and wide layouts, member pane, maximize, "
+            "restore and draft retention passed");
+  return 0;
+}
+
+static bool test_callback(const std::string &query) {
+  WSADATA data;
+  if (WSAStartup(MAKEWORD(2, 2), &data))
+    return false;
+  SOCKET socket_id = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons(RC_OAUTH_PORT);
+  std::string request = std::string("GET ") + RC_OAUTH_PATH + query +
+                        " HTTP/1.1\r\nHost: " + RC_OAUTH_HOST + "\r\n\r\n";
+  DWORD timeout = 4000;
+  bool connected =
+      socket_id != INVALID_SOCKET &&
+      setsockopt(socket_id, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout,
+                 sizeof timeout) == 0 &&
+      connect(socket_id, (const sockaddr *)&address, sizeof address) == 0;
+  char out[400] = {};
+  int count = 0;
+  if (connected && send(socket_id, request.data(), (int)request.size(), 0) ==
+                       (int)request.size())
+    count = recv(socket_id, out, sizeof out - 1, 0);
+  if (socket_id != INVALID_SOCKET)
+    closesocket(socket_id);
+  WSACleanup();
+  return count > 0 && strstr(out, "HTTP/1.1 200 OK");
+}
+
+static std::string clipboard_url(HWND owner) {
+  std::string out;
+  if (!OpenClipboard(owner))
+    return out;
+  HANDLE data = GetClipboardData(CF_UNICODETEXT);
+  if (data) {
+    const wchar_t *text = (const wchar_t *)GlobalLock(data);
+    char url[1024] = {};
+    if (text) {
+      if (WideCharToMultiByte(CP_UTF8, 0, text, -1, url, sizeof url, 0, 0))
+        out = url;
+      GlobalUnlock(data);
+    }
+  }
+  CloseClipboard();
+  return out;
+}
+
+static int account_modes(HWND app) {
+  HWND mode = GetDlgItem(app, 100), app_id = GetDlgItem(app, 102),
+       key = GetDlgItem(app, 103), status = GetDlgItem(app, 112),
+       servers = GetDlgItem(app, 120), account = GetDlgItem(app, 145),
+       chat = GetDlgItem(app, 107), compose = GetDlgItem(app, 108);
+  SendMessageW(mode, CB_SETCURSEL, 3, 0);
+  SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
+  SetWindowTextW(key, L"fixture.invalid-token");
+  SendMessageW(app, WM_COMMAND, 104, 0);
+  CHECK(wait_text(status, L"Discord rejected"));
+  CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
+  SetWindowTextW(key, L"fixture.pasted+token/=");
+  SendMessageW(app, WM_COMMAND, 104, 0);
+  CHECK(wait_text(account, L"FixtureAccount"));
+  CHECK(wait_text(status, L"guilds scope"));
+  CHECK(!IsWindowEnabled(compose));
+  CHECK(SendMessageW(servers, LB_GETCOUNT, 0, 0) == 0);
+  SendMessageW(app, WM_COMMAND, 106, 0);
+  CHECK(wait_text(status, L"Disconnected"));
+
+  SendMessageW(mode, CB_SETCURSEL, 2, 0);
+  SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
+  SetWindowTextW(app_id, L"123456789012345678");
+  SendMessageW(app, WM_COMMAND, 110, 0);
+  CHECK(wait_text(status, L"Link copied"));
+  std::string uri = clipboard_url(app);
+  CHECK(uri.find("https://discord.com/oauth2/authorize?") == 0);
+  size_t s = uri.find("&state="), c = uri.find("&code_challenge=");
+  CHECK(s != std::string::npos && c != std::string::npos);
+  std::string state = uri.substr(s + 7, 43), challenge = uri.substr(c + 16, 43);
+  CHECK(state.size() == 43 && challenge.size() == 43 && state != challenge);
+  SetWindowTextW(
+      key, L"http://127.0.0.1:48731/oauth2/callback?state=wrong&code=fixture");
+  SendMessageW(app, WM_COMMAND, 104, 0);
+  CHECK(wait_text(status, L"Paste the full callback URL"));
+  CHECK(test_callback("?code=fixture_" + challenge + "&state=" + state +
+                      "&iss=https%3A%2F%2Fdiscord.com"));
+  CHECK(wait_text(chat, L"Signed in to your Discord account"));
+  CHECK(wait_text(status, L"Discord sign-in renewed"));
+  CHECK(SendMessageW(servers, LB_GETCOUNT, 0, 0) == 1);
+  CHECK(!IsWindowEnabled(compose));
+  SendMessageW(servers, LB_SETCURSEL, 0, 0);
+  SendMessageW(app, WM_COMMAND, MAKEWPARAM(120, LBN_SELCHANGE),
+               (LPARAM)servers);
+  CHECK(contains(GetDlgItem(app, 143), L"Fixture Guild"));
+  SendMessageW(app, WM_COMMAND, 106, 0);
+  CHECK(wait_text(status, L"Disconnected"));
+  // Complete a new request using only the manual callback field.
+  SendMessageW(app, WM_COMMAND, 110, 0);
+  CHECK(wait_text(status, L"Link copied"));
+  uri = clipboard_url(app);
+  s = uri.find("&state=");
+  c = uri.find("&code_challenge=");
+  CHECK(s != std::string::npos && c != std::string::npos);
+  std::string manual = std::string(RC_OAUTH_REDIRECT) +
+                       "?state=" + uri.substr(s + 7, 43) + "&code=fixture_" +
+                       uri.substr(c + 16, 43);
+  wchar_t callback[1024];
+  CHECK(MultiByteToWideChar(CP_UTF8, 0, manual.c_str(), -1, callback, 1024));
+  SetWindowTextW(key, callback);
+  SendMessageW(app, WM_COMMAND, 104, 0);
+  CHECK(wait_text(status, L"Discord sign-in renewed"));
+  SendMessageW(app, WM_COMMAND, 106, 0);
+  CHECK(wait_text(status, L"Disconnected"));
+  std::puts("OAuth UI: rejected token, paste sign-in, PKCE callback, refresh, "
+            "scope and sign-out passed");
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  bool oauth = argc == 4 && std::strcmp(argv[1], "--oauth") == 0;
   bool preview = argc == 2 && std::strcmp(argv[1], "--preview") == 0;
   Child child;
   STARTUPINFOW startup = {};
   startup.cb = sizeof startup;
-  wchar_t command[260];
-  std::wcscpy(command, preview ? L"preview\\RetroCord-Offline-Preview.exe"
-                               : L"dist\\release\\RetroCord.exe");
+  wchar_t command[1024];
+  if (oauth) {
+    wchar_t port[16], ca[512];
+    CHECK(MultiByteToWideChar(CP_ACP, 0, argv[2], -1, port, 16));
+    CHECK(MultiByteToWideChar(CP_ACP, 0, argv[3], -1, ca, 512));
+    int count = _snwprintf(
+        command, 1024,
+        L"build\\tests\\oauth-fixture.exe --oauth-fixture %ls \"%ls\"", port,
+        ca);
+    CHECK(count > 0 && count < 1024);
+  } else {
+    std::wcscpy(command, preview ? L"preview\\RetroCord-Offline-Preview.exe"
+                                 : L"dist\\release\\RetroCord.exe");
+  }
   CHECK(CreateProcessW(0, command, 0, 0, FALSE, 0, 0, 0, &startup,
                        &child.process));
   CHECK(WaitForInputIdle(child.process.hProcess, 10000) == 0);
@@ -73,8 +270,24 @@ int main(int argc, char **argv) {
        compose = GetDlgItem(app, 108), status = GetDlgItem(app, 112);
   CHECK(chat && compose && status);
   RECT r;
-  GetWindowRect(app, &r);
-  CHECK(r.right - r.left == 640 && r.bottom - r.top == 480);
+  CHECK(GetWindowRect(app, &r));
+  if (preview) {
+    CHECK(r.right - r.left == 640 && r.bottom - r.top == 480);
+  } else {
+    LONG style = GetWindowLongW(app, GWL_STYLE);
+    CHECK((style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) ==
+          (WS_THICKFRAME | WS_MAXIMIZEBOX));
+    CHECK(resize(app, 640, 480));
+  }
+  if (oauth) {
+    CHECK(resize(app, 460, 360));
+    CHECK(fits(app, GetDlgItem(app, 100)) && fits(app, GetDlgItem(app, 104)));
+    CHECK(account_modes(app) == 0);
+    PostMessageW(app, WM_CLOSE, 0, 0);
+    CHECK(WaitForSingleObject(child.process.hProcess, 5000) == WAIT_OBJECT_0);
+    child.window = 0;
+    return 0;
+  }
   CHECK(!IsWindowEnabled(compose));
   SendMessageW(app, WM_COMMAND, 104, 0);
   CHECK(wait_text(status, L"Offline demo connected"));
@@ -104,6 +317,7 @@ int main(int argc, char **argv) {
     SendMessageW(app, WM_COMMAND, 311, 0);
     SendMessageW(app, WM_COMMAND, 322, 0);
     SendMessageW(app, WM_COMMAND, 320, 0);
+    CHECK(resize_chat(app, chat, compose) == 0);
     std::puts("Native UI: server/channel/member panels, 640x480 sidebar "
               "toggles and theme/font commands passed");
   }

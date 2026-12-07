@@ -7,7 +7,7 @@ scratch=$(mktemp -d)
 trap 'rm -r -- "$scratch"' EXIT
 
 for mode in release debug; do
- archive="RetroCord-0.3-$mode.zip"
+ archive="RetroCord-0.4-$mode.zip"
  unzip -tq "$archive"
  mkdir "$scratch/$mode"
  unzip -q "$archive" -d "$scratch/$mode"
@@ -23,8 +23,8 @@ for mode in release debug; do
  cmp "$scratch/$mode/trust.pem" "$mode/trust.pem"
 done
 
-unzip -tq RetroCord-0.3-source.zip
-unzip -q RetroCord-0.3-source.zip -d "$scratch/source"
+unzip -tq RetroCord-0.4-source.zip
+unzip -q RetroCord-0.4-source.zip -d "$scratch/source"
 tar -tzf "$scratch/source/wolfSSL-source.tar.gz" > "$scratch/wolfssl-files.txt"
 tar -tzf "$scratch/source/RetroCord-source.tar.gz" > "$scratch/source-files.txt"
 grep -Fxq 'wolfssl/COPYING' "$scratch/wolfssl-files.txt"

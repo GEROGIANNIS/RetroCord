@@ -6,7 +6,7 @@ The detailed acceptance requirements remain in todo.md. This table records evide
 | --- | --- | --- |
 | M0 audit | SDK declarations for online build, pinned toolchain/dependency, strict PE/import audit, SIMD scan, RNG test | XP/7 VM and hardware tests, full runtime dispatch and minimum CPU validation |
 | M1 network/TLS | IPv4, nonblocking sockets, 30-second phase deadlines, SNI, verified chain/hostname, strict bounded HTTP framing, cancellation | App-controlled DNS deadline, IPv6, keep-alive, gzip/deflate, safe redirect following, reconnection; certificate revocation |
-| M2 accounts | Bot-only verification, identity, masked memory-only token, logout and HTTP 401 cleanup | OAuth2/PKCE, refresh, multiple profiles, optional encrypted storage; authorization-specific capabilities |
+| M2 accounts | Bot token and OAuth2 token verification, browser email sign-in with PKCE, OAuth token refresh, memory-only credentials | Live Discord acceptance, multiple profiles, optional encrypted storage and separately authorized personal features |
 | M3 REST | API v10, strict bounded JSON, UTF-8/surrogate validation, decimal uint64 snowflakes, route/global cooldowns | Reusable method/endpoint layer, full queue, structured Discord errors and explicit permission model |
 | M4 Gateway | Verified WSS, bounded frame parser, masking/fragments, heartbeat/ACK, reconnect/resume, intents and UI dispatch | Authenticated Discord acceptance, compressed events, large-server behavior and prolonged reconnect testing |
 | M5 interface | Native split panes, member toggle, dark/light/classic, adjustable fonts, keyboard navigation and message context menu | Legacy display/DPI testing, rich chat rendering, full visual parity |

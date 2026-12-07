@@ -1,4 +1,4 @@
-RetroCord 0.3 development candidate — local evidence, 2026-12-07
+RetroCord 0.4 development candidate — local evidence, 2026-12-07
 
 Scope and status
 - Original successful GitHub Actions run: 47786579314 at
@@ -15,6 +15,7 @@ Scope and status
 Automated host checks: PASS
 - 105 HTTP cases plus output bounds, overflow, rate-limit headers and binary framing checks.
 - WebSocket upgrade, masks, fragmented UTF-8, control frames and rejection cases.
+- OAuth callback origin, state, issuer, bounds and form encoding.
 - 55 JSON cases plus token budgets, UTF-8/surrogate validation, bounded UTF-16
   decoding and checked decimal 64-bit snowflakes.
 - Fractional rate delays, learned/shared buckets, route/major isolation,
@@ -33,7 +34,7 @@ Executable checks: PASS
   i486. Application/library flags alone do NOT prove an i486 executable.
 - Freestanding offline preview rebuilt with MinGW, no C++ runtime, same PE
   and instruction gates; Clang/lld branch not rerun.
-- Release executable is approximately 822 KiB. The offline preview is 11264 bytes.
+- The freestanding offline preview is 11264 bytes.
 
 Windows execution under Wine 9.0: PASS
 - Release/debug wolfSSL RNG initialization and two generated blocks.
@@ -50,8 +51,11 @@ Windows execution under Wine 9.0: PASS
   structure, ordered message model, reply/edit/reaction payloads, pinned
   messages, attachment metadata and HTTP 401/429.
 - Native release UI: server/channel/member panes, sidebar visibility, theme
-  and font commands at 640x480, offline Unicode connect/send/disconnect,
+  and font commands at 640x480, compact 460x360 and wide 840x560 layouts,
+  maximize/restore, draft retention, offline Unicode connect/send/disconnect,
   rejected credential clearing and orderly close.
+- OAuth2 UI and local TLS fixture: rejected credentials, pasted access token, S256
+  PKCE browser callback, authorization scopes, token renewal and sign-out.
 - Freestanding preview UI: 640x480, offline Unicode connect/send/disconnect
   and orderly close. It exposes no online authentication mode.
 
@@ -73,12 +77,13 @@ Trust bundle
 Not tested / not claimed
 - Windows XP SP3 x86 or Windows 7 x86/x64 in a VM or on physical hardware.
   User explicitly deferred target-system testing until a machine is ready.
-- Live authenticated bot login, permissions, history, sending, revoked token
+- Live Discord OAuth2 authorization and authenticated bot login, permissions,
+  history, sending, revoked token
   and server rate limits. No bot credentials were supplied.
 - Minimum CPU, idle/peak RAM, 128/256 MB, single-core CPU, DPI/font coverage,
   long-duration leaks, complete OOM recovery or full fuzz coverage.
 - Full reference parity remains open. See ROADMAP.md and docs/REFERENCES.md
-  for media preview, OAuth2, notification, voice and video gaps.
+  for media preview, personal chat, notification, voice and video gaps.
 
 Distribution
 - dist/ contains portable release/debug ZIPs and companion source ZIP.

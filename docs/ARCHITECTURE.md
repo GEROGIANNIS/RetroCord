@@ -11,3 +11,5 @@ The production client in `src/client.cpp` uses standard Unicode Win32 controls f
 `src/http.hpp` parses bounded HTTP/1.1 framing, and `src/websocket.hpp` parses the upgrade and subsequent frames. REST rate state lives on the REST worker and maps up to 32 route/bucket cooldowns plus a global deadline. The JSON tokenizer in `src/json.hpp` enforces size, token, depth, UTF-8 and surrogate bounds. `src/files.hpp` handles UI-selected file paths and bounded attachment buffers. Downloads use a separate verified CDN request with no bot authorization header.
 
 The production binary uses XP SDK declarations from `src/win.hpp` and the checked PE import list. The minimal preview path keeps its small Win32 declaration set for a freestanding build.
+
+`src/oauth_protocol.hpp` checks the browser callback and encodes form data. `src/oauth_loopback.hpp` listens on the loopback interface during sign-in, with a manual callback available for a browser on a different device. `src/oauth.hpp` validates the user authorization, scopes and expiry on the REST worker and keeps tokens in memory. Bearer requests are limited to identity and server memberships.

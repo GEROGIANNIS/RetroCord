@@ -53,7 +53,7 @@ for mode in release debug; do
  cp /usr/share/common-licenses/MPL-2.0 "$stage/licenses/Mozilla-MPL-2.0.txt"
  cp docs/*.md "$stage/docs/"
  {
-  printf 'RetroCord 0.3 development candidate (%s)\n' "$mode"
+  printf 'RetroCord 0.4 development candidate (%s)\n' "$mode"
   printf 'wolfSSL %s commit %s\n' "$WOLFSSL_VERSION" "$WOLFSSL_COMMIT"
   "$CROSS-g++" --version
   "$CROSS-objdump" --version | head -1
@@ -62,8 +62,8 @@ for mode in release debug; do
   printf '\nTarget: x86 PE32, Windows subsystem 5.1; XP/7 device tests pending.\n'
  } > "$stage/BUILD-INFO.txt"
  (cd "$stage"; find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS)
- rm -f "dist/RetroCord-0.3-$mode.zip"
- (cd "$stage"; zip -q -r "../RetroCord-0.3-$mode.zip" .)
+ rm -f "dist/RetroCord-0.4-$mode.zip"
+ (cd "$stage"; zip -q -r "../RetroCord-0.4-$mode.zip" .)
 done
 # Keep source beside binaries when redistributing GPL builds.
 mkdir -p dist/source
@@ -71,13 +71,14 @@ source_paths=(.clang-format src tests ci .github docs trust README.md MVP.md ROA
 tar -czf dist/source/RetroCord-source.tar.gz "${source_paths[@]}"
 git -C build/wolfssl archive --format=tar.gz --prefix=wolfssl/ "$WOLFSSL_COMMIT" > dist/source/wolfSSL-source.tar.gz
 cp LICENSE COPYING ci/GCC-RUNTIME-EXCEPTION.txt dist/source/
-rm -f dist/RetroCord-0.3-source.zip
-(cd dist/source; zip -q -r ../RetroCord-0.3-source.zip .)
-(cd dist; sha256sum RetroCord-0.3-{release,debug,source}.zip > SHA256SUMS)
+rm -f dist/RetroCord-0.4-source.zip
+(cd dist/source; zip -q -r ../RetroCord-0.4-source.zip .)
+(cd dist; sha256sum RetroCord-0.4-{release,debug,source}.zip > SHA256SUMS)
 # Dedicated transport test binary has the only host/port/trust override.
 "$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST tests/tls_probe.cpp src/tls.cpp "${link[@]}" -o build/tests/tls-probe.exe
 "$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST tests/gateway_test.cpp src/tls.cpp "${link[@]}" -o build/tests/gateway-test.exe
+"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST -DRC_OAUTH_TEST src/client.cpp src/tls.cpp -mwindows "${link[@]}" -o build/tests/oauth-fixture.exe
 cp trust/trust.pem build/tests/trust.pem
-"$CROSS-g++" -std=c++11 -Os -static tests/ui_test.cpp -luser32 -o build/tests/ui-test.exe
+"$CROSS-g++" -std=c++11 -Os -static tests/ui_test.cpp -luser32 -lws2_32 -o build/tests/ui-test.exe
 "$CROSS-g++" -std=c++11 -Os -static tests/core_test.cpp -luser32 -lws2_32 -o build/tests/core-test.exe
 printf 'Release, debug and companion source ZIPs are in dist/.\n'

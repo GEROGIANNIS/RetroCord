@@ -29,9 +29,9 @@ Release uses -Os and stripped symbols; debug uses -Og/-g3. The TLS dependency is
 
 ## Outputs
 
-- dist/RetroCord-0.3-release.zip: portable executable, roots, reports, documentation, licenses and per-file hashes.
-- dist/RetroCord-0.3-debug.zip: debug candidate with the same supporting files.
-- dist/RetroCord-0.3-source.zip: exact working application sources/build scripts and pinned wolfSSL source.
+- dist/RetroCord-0.4-release.zip: portable executable, roots, reports, documentation, licenses and per-file hashes.
+- dist/RetroCord-0.4-debug.zip: debug candidate with the same supporting files.
+- dist/RetroCord-0.4-source.zip: exact working application sources/build scripts and pinned wolfSSL source.
 - dist/SHA256SUMS: hashes for all three ZIPs.
 - build/tests/tls-probe.exe: test-only network probe, excluded from portable ZIPs.
 

@@ -24,7 +24,7 @@ jobs:
             "mingw-w64-common=$MINGW_HEADERS_VERSION" \
             "mingw-w64-i686-dev=$MINGW_HEADERS_VERSION" \
             autoconf automake libtool pkg-config zip unzip
-      - name: Sanitized HTTP, JSON, WebSocket and rate-limit tests
+      - name: Sanitized HTTP, JSON, WebSocket, OAuth and rate-limit tests
         run: bash ci/test.sh
       - name: Build and audit release and debug candidates
         run: bash ci/build.sh
@@ -39,7 +39,7 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y wine wine32:i386 xvfb xauth nodejs openssl
-      - name: Test TLS, bot login validation, Gateway, transfers and native UI under Wine
+      - name: Test TLS, Discord sign-in, Gateway, transfers and native UI under Wine
         run: |
           set -o pipefail
           xvfb-run -a bash ci/test-tls.sh |& tee build/tests/wine.log
@@ -47,7 +47,7 @@ jobs:
         with:
           name: RetroCord-XP-candidate
           path: |
-            dist/RetroCord-0.3-*.zip
+            dist/RetroCord-0.4-*.zip
             dist/SHA256SUMS
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

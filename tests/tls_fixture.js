@@ -6,7 +6,7 @@ const [key, cert, expiredCert, crossCert, portFile] = process.argv.slice(2);
 const ports = {};
 function record(name, server) {
   ports[name] = server.address().port;
-  if (Object.keys(ports).length === 6) fs.writeFileSync(portFile, JSON.stringify(ports));
+  if (Object.keys(ports).length === 7) fs.writeFileSync(portFile, JSON.stringify(ports));
 }
 function peer(certificate, name) {
   const server = tls.createServer({key: fs.readFileSync(key), cert: fs.readFileSync(certificate), minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2'}, socket => {
@@ -151,3 +151,72 @@ const files = tls.createServer({
 });
 files.on('tlsClientError', () => {});
 files.listen(0, '127.0.0.1', () => record('files', files));
+
+// Exercise the actual Windows sign-in UI and TLS requests without Discord accounts.
+const oauth = tls.createServer({
+    key: fs.readFileSync(key), cert: fs.readFileSync(cert),
+    minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2'
+}, socket => {
+    let input = Buffer.alloc(0);
+    socket.setTimeout(5000, () => socket.destroy());
+    socket.on('error', () => {});
+    const response = (status, obj) => {
+        const body = JSON.stringify(obj);
+        socket.end(`HTTP/1.1 ${status}\r\nContent-Type: application/json\r\n` +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    };
+    socket.on('data', data => {
+        input = Buffer.concat([input, data]);
+        if (input.length > 8192) return socket.destroy();
+        const end = input.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const header = input.subarray(0, end).toString();
+        const auth = /^Authorization: Bearer (.+)\r?$/im.exec(header);
+        if (header.startsWith('POST /api/v10/oauth2/token HTTP/1.1')) {
+            const length = /^Content-Length: (\d+)\r?$/im.exec(header);
+            if (!length || /authorization:/i.test(header) ||
+                !/content-type: application\/x-www-form-urlencoded/i.test(header))
+                return response('400 Bad Request', {});
+            if (input.length < end + 4 + Number(length[1])) return;
+            const form = new URLSearchParams(input.subarray(end + 4).toString());
+            if (form.get('client_id') !== '123456789012345678' || form.has('client_secret'))
+                return response('400 Bad Request', {});
+            if (form.get('grant_type') === 'refresh_token' &&
+                form.get('refresh_token') === 'fixture_refresh') {
+                return response('200 OK', {
+                    token_type: 'Bearer', access_token: 'fixture_refreshed',
+                    refresh_token: 'fixture_rotated'
+                });
+            }
+            const verifier = form.get('code_verifier') || '';
+            const challenge = crypto.createHash('sha256').update(verifier).digest('base64')
+                .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            if (form.get('grant_type') !== 'authorization_code' ||
+                form.get('redirect_uri') !== 'http://127.0.0.1:48731/oauth2/callback' ||
+                !/^[a-zA-Z0-9_-]{43}$/.test(verifier) ||
+                form.get('code') !== 'fixture_' + challenge)
+                return response('400 Bad Request', {});
+            return response('200 OK', {
+                token_type: 'Bearer', access_token: 'fixture_browser',
+                refresh_token: 'fixture_refresh'
+            });
+        }
+        const access = auth && auth[1].trim();
+        if (!['fixture.pasted+token/=', 'fixture_browser', 'fixture_refreshed'].includes(access))
+            return response('401 Unauthorized', {});
+        if (header.startsWith('GET /api/v10/oauth2/@me HTTP/1.1')) {
+            return response('200 OK', {
+                application: {id: '123456789012345678'},
+                user: {id: '223456789012345678', username: 'FixtureAccount'},
+                scopes: access === 'fixture.pasted+token/=' ? ['identify'] : ['identify', 'guilds'],
+                expires: new Date(Date.now() + (access === 'fixture_browser' ? 25000 : 3600000)).toISOString()
+            });
+        }
+        if (header.startsWith('GET /api/v10/users/@me/guilds?limit=200 HTTP/1.1') &&
+            access !== 'fixture.pasted+token/=')
+            return response('200 OK', [{id: '323456789012345678', name: 'Fixture Guild'}]);
+        response('403 Forbidden', {});
+    });
+});
+oauth.on('tlsClientError', () => {});
+oauth.listen(0, '127.0.0.1', () => record('oauth', oauth));

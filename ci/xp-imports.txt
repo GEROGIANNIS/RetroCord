@@ -205,3 +205,15 @@ shell32.dll DragQueryFileW
 user32.dll CallWindowProcW
 user32.dll ScreenToClient
 user32.dll SetWindowLongW
+kernel32.dll GetSystemTimeAsFileTime
+kernel32.dll SystemTimeToFileTime
+msvcrt.dll _strnicmp
+shell32.dll ShellExecuteW
+ws2_32.dll accept
+ws2_32.dll bind
+ws2_32.dll htonl
+ws2_32.dll listen
+ws2_32.dll setsockopt
+user32.dll PtInRect
+user32.dll SystemParametersInfoW
+user32.dll GetWindowLongW

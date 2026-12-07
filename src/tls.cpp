@@ -7,6 +7,8 @@
 #include <wolfssl/error-ssl.h>
 #include <wolfssl/wolfcrypt/random.h>
 #include <wolfssl/wolfcrypt/sha.h>
+#include <wolfssl/wolfcrypt/sha256.h>
+#include <wolfssl/wolfcrypt/hash.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -15,6 +17,7 @@
 #include "rate_limit.hpp"
 #include "websocket.hpp"
 #include "transfer.hpp"
+#include "oauth_protocol.hpp"
 static const char host[] = "discord.com";
 static volatile LONG cancelled = 0;
 extern "C" void rc_cancel() { InterlockedExchange(&cancelled, 1); }
@@ -197,11 +200,24 @@ static bool setup_tls(Session &t, const char *name, const char *ca) {
                         (unsigned short)strlen(name)) == WOLFSSL_SUCCESS &&
          wolfSSL_check_domain_name(t.ssl, name) == WOLFSSL_SUCCESS;
 }
+struct ResponseWire {
+  std::string bytes;
+  bool sensitive;
+  explicit ResponseWire(bool sensitive) : sensitive(sensitive) {
+    if (sensitive)
+      bytes.reserve(32768);
+  }
+  ~ResponseWire() {
+    if (sensitive && !bytes.empty())
+      SecureZeroMemory(&bytes[0], bytes.size());
+  }
+};
+
 static int exchange(Session &t, std::string &req, char *out, int cap,
                     RcHttpMeta &meta, char *diagnostic, int dc,
                     size_t *binary_size = 0, const char *file = 0,
                     size_t file_size = 0, const char *trailer = "",
-                    RcTransferProgress progress = 0) {
+                    RcTransferProgress progress = 0, bool sensitive = false) {
   int k;
   do {
     k = wolfSSL_connect(t.ssl);
@@ -238,7 +254,8 @@ static int exchange(Session &t, std::string &req, char *out, int cap,
     SecureZeroMemory(&req[0], req.size());
   if (!written)
     return fail(diagnostic, dc, "HTTPS write");
-  std::string wire;
+  ResponseWire response(sensitive);
+  std::string &wire = response.bytes;
   size_t last_progress = 0;
   char buf[8192];
   t.net.start = GetTickCount();
@@ -249,6 +266,10 @@ static int exchange(Session &t, std::string &req, char *out, int cap,
         continue;
       return fail(diagnostic, dc, "HTTPS incomplete response",
                   wolfSSL_get_error(t.ssl, k));
+    }
+    if (sensitive && wire.size() + k > 32768) {
+      SecureZeroMemory(buf, sizeof buf);
+      return fail(diagnostic, dc, "OAuth response limit");
     }
     wire.append(buf, k);
     if (binary_size && progress && wire.size() - last_progress >= 262144) {
@@ -264,13 +285,15 @@ static int exchange(Session &t, std::string &req, char *out, int cap,
   }
   return fail(diagnostic, dc, "HTTPS timeout");
 }
-static bool valid_request(const char *path, const char *token) {
+static bool valid_request(const char *path, const char *token, bool bearer) {
   if (!path || !token || strncmp(path, "/api/v10/", 9) != 0 ||
-      strlen(path) > 512 || strlen(token) > 200)
+      strlen(path) > 512 || (!bearer && strlen(token) > 200))
     return false;
   for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
     if (*p <= 32 || *p >= 127 || *p == '#' || *p == '\\')
       return false;
+  if (bearer)
+    return rc_oauth_token(token);
   for (const char *p = token; *p; ++p)
     if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
           (*p >= '0' && *p <= '9') || *p == '.' || *p == '_' || *p == '-'))
@@ -298,13 +321,19 @@ static void rate_body(RcHttpMeta &meta, const char *body) {
 }
 static RcRateLimit limits;
 #ifdef RC_TLS_TEST
-static unsigned short file_fixture_port;
-static const char *file_fixture_ca;
+static unsigned short fixture_port;
+static const char *fixture_ca;
+extern "C" void rc_fixture_transport(unsigned short port, const char *ca) {
+  fixture_port = port;
+  fixture_ca = ca;
+}
+
 #endif
 static int request(const char *method, const char *path, const char *token,
                    const char *post, char *out, int cap, char *diagnostic,
                    int dc, const char *file = 0, size_t file_size = 0,
-                   const char *boundary = 0, RcTransferProgress progress = 0) {
+                   const char *boundary = 0, RcTransferProgress progress = 0,
+                   bool bearer = false, bool form = false) {
   if (!out || cap < 1)
     return fail(diagnostic, dc, "Invalid output buffer");
   out[0] = 0;
@@ -312,9 +341,10 @@ static int request(const char *method, const char *path, const char *token,
       (strcmp(method, "GET") && strcmp(method, "POST") &&
        strcmp(method, "PATCH") && strcmp(method, "DELETE") &&
        strcmp(method, "PUT")) ||
-      !valid_request(path, token) || (post && strlen(post) > 50000))
+      !valid_request(path, token, bearer) || (post && strlen(post) > 50000))
     return fail(diagnostic, dc, "Invalid request");
-  std::string route = method;
+  std::string route = bearer || form ? "OAuth " : "";
+  route += method;
   route += ' ';
   route += path;
   size_t query = route.find('?');
@@ -323,7 +353,7 @@ static int request(const char *method, const char *path, const char *token,
   // Discord bucket paths share non-major IDs. Keep major guild/channel IDs
   // separate so a cooldown for one server does not block another one.
   std::string major;
-  size_t segment = route.find('/', route.find(' ') + 2);
+  size_t segment = route.find('/', route.find("/api/v10/") + 1);
   std::string previous;
   while (segment != std::string::npos) {
     size_t end = route.find('/', segment + 1);
@@ -354,11 +384,11 @@ static int request(const char *method, const char *path, const char *token,
   const char *destination = host, *identity = host, *roots = ca;
   unsigned short port = 443;
 #ifdef RC_TLS_TEST
-  if (file_fixture_port) {
+  if (fixture_port) {
     destination = "127.0.0.1";
     identity = "localhost";
-    port = file_fixture_port;
-    roots = file_fixture_ca;
+    port = fixture_port;
+    roots = fixture_ca;
   }
 #endif
   if (!open_tcp(t, destination, port))
@@ -373,10 +403,10 @@ static int request(const char *method, const char *path, const char *token,
   req += path;
   req +=
       " HTTP/1.1\r\nHost: discord.com\r\nUser-Agent: DiscordBot "
-      "(https://github.com/GEROGIANNIS/RetroCord, 0.3)\r\nAccept: "
+      "(https://github.com/GEROGIANNIS/RetroCord, 0.4)\r\nAccept: "
       "application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n";
   if (*token) {
-    req += "Authorization: Bot ";
+    req += bearer ? "Authorization: Bearer " : "Authorization: Bot ";
     req += token;
     req += "\r\n";
   }
@@ -393,7 +423,7 @@ static int request(const char *method, const char *path, const char *token,
       trailer += "--\r\n";
       count += file_size + trailer.size();
     } else
-      req += "application/json";
+      req += form ? "application/x-www-form-urlencoded" : "application/json";
     snprintf(length, sizeof length, "%u", (unsigned)count);
     req += "\r\nContent-Length: ";
     req += length;
@@ -404,7 +434,7 @@ static int request(const char *method, const char *path, const char *token,
     req += post;
   RcHttpMeta meta;
   int status = exchange(t, req, out, cap, meta, diagnostic, dc, 0, file,
-                        file_size, trailer.c_str(), progress);
+                        file_size, trailer.c_str(), progress, form);
   if (status > 0) {
     if (status == 429)
       rate_body(meta, out);
@@ -427,6 +457,52 @@ extern "C" int rc_https(const char *path, const char *token, const char *post,
   return rc_request(post ? "POST" : "GET", path, token, post, out, cap,
                     diagnostic, dc);
 }
+// Keep bearer credentials on the two documented identity endpoints.
+extern "C" int rc_oauth_get(const char *path, const char *access, char *out,
+                            int cap, char *diagnostic, int dc) {
+  const char guilds[] = "/api/v10/users/@me/guilds?";
+  if (!path || (strcmp(path, "/api/v10/oauth2/@me") &&
+                strncmp(path, guilds, sizeof guilds - 1)))
+    return fail(diagnostic, dc, "Unsupported OAuth resource");
+  return request("GET", path, access, 0, out, cap, diagnostic, dc, 0, 0, 0, 0,
+                 true);
+}
+
+extern "C" int rc_oauth_exchange(const char *form, char *out, int cap,
+                                 char *diagnostic, int dc) {
+  return request("POST", "/api/v10/oauth2/token", "", form, out, cap,
+                 diagnostic, dc, 0, 0, 0, 0, false, true);
+}
+
+static void base64url32(const unsigned char bytes[32], char *out) {
+  std::string encoded = rc_ws_base64(bytes, 32);
+  for (size_t i = 0; i < 43; ++i)
+    out[i] = encoded[i] == '+' ? '-' : encoded[i] == '/' ? '_' : encoded[i];
+  out[43] = 0;
+  SecureZeroMemory(&encoded[0], encoded.size());
+}
+
+extern "C" int rc_oauth_pkce(char *state, char *verifier, char *challenge) {
+  if (!initialize_wolfssl())
+    return 0;
+  WC_RNG rng;
+  if (wc_InitRng(&rng))
+    return 0;
+  unsigned char bytes[64], hash[32];
+  int rc = wc_RNG_GenerateBlock(&rng, bytes, sizeof bytes);
+  wc_FreeRng(&rng);
+  if (!rc) {
+    base64url32(bytes, state);
+    base64url32(bytes + 32, verifier);
+    rc = wc_Sha256Hash((const byte *)verifier, 43, hash);
+    if (!rc)
+      base64url32(hash, challenge);
+  }
+  SecureZeroMemory(bytes, sizeof bytes);
+  SecureZeroMemory(hash, sizeof hash);
+  return rc == 0;
+}
+
 extern "C" int rc_crypto_selftest() {
   if (wolfSSL_Init() != WOLFSSL_SUCCESS)
     return 1;
@@ -708,11 +784,11 @@ extern "C" int rc_download(const char *url, char *out, int cap, size_t *size,
   const char *destination = cdn, *identity = cdn, *roots = ca;
   unsigned short port = 443;
 #ifdef RC_TLS_TEST
-  if (file_fixture_port) {
+  if (fixture_port) {
     destination = "127.0.0.1";
     identity = "localhost";
-    port = file_fixture_port;
-    roots = file_fixture_ca;
+    port = fixture_port;
+    roots = fixture_ca;
   }
 #endif
   if (!open_tcp(tls, destination, port) ||
@@ -733,8 +809,8 @@ extern "C" int rc_file_probe(unsigned short port, const char *ca) {
   WSADATA data;
   if (WSAStartup(MAKEWORD(2, 2), &data))
     return 2;
-  file_fixture_port = port;
-  file_fixture_ca = ca;
+  fixture_port = port;
+  fixture_ca = ca;
   const char fixture[] = {'A', 0, (char)0xff, 'Z'};
   char out[1024], diagnostic[256] = {};
   int upload = rc_upload("/api/v10/channels/123/messages", "fixture_bot",
@@ -744,7 +820,7 @@ extern "C" int rc_file_probe(unsigned short port, const char *ca) {
   int download =
       rc_download("https://cdn.discordapp.com/attachments/1/2/fixture.bin", out,
                   sizeof out, &size, diagnostic, 256, 0);
-  file_fixture_port = 0;
+  fixture_port = 0;
   WSACleanup();
   bool ok = upload == 200 && download == 200 && size == sizeof fixture &&
             !memcmp(out, fixture, size);

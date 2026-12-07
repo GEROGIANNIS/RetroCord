@@ -1,12 +1,12 @@
-# RetroCord — native legacy Windows Discord bot client
+# RetroCord — native legacy Windows Discord client
 
 RetroCord is a portable C++/Win32 client targeting Windows XP SP3 x86 and Windows 7 x86/x64 through WoW64. It uses direct Winsock 2 and statically linked wolfSSL TLS 1.2 with certificate-chain, hostname and SNI checks and an independent `trust.pem`. There is no browser engine, Python, .NET, mandatory proxy or Schannel transport.
 
-This is a **0.3 development candidate**. XP and Windows 7 device testing remains pending. See [the compatibility evidence](docs/COMPATIBILITY.md), [MVP](MVP.md) and [roadmap](ROADMAP.md).
+This is a **0.4 development candidate**. XP and Windows 7 device testing remains pending. See [the compatibility evidence](docs/COMPATIBILITY.md), [MVP](MVP.md) and [roadmap](ROADMAP.md).
 
 ## Run
 
-1. Extract `dist/RetroCord-0.3-release.zip` on the target machine. Keep `RetroCord.exe` and `trust.pem` together, and set the correct system date/time.
+1. Extract `dist/RetroCord-0.4-release.zip` on the target machine. Keep `RetroCord.exe` and `trust.pem` together, and set the correct system date/time.
 2. Start the application. The offline demo works without credentials or Internet access.
 3. For Discord, select **Direct bot**, then **Test TLS**. Continue only after a successful verified HTTPS request. Never bypass certificate verification.
 4. Invite a bot from the [Discord Developer Portal](https://discord.com/developers/applications) to a test server. Grant View Channel, Read Message History and Send Messages. Paste the bot token and connect. Select a server and a text channel, or enter a channel ID before connecting.
@@ -15,7 +15,9 @@ This is a **0.3 development candidate**. XP and Windows 7 device testing remains
 7. Use **View** to show the member pane and switch themes or fonts. **Ctrl+Enter** sends the draft, **F5** loads the latest messages, and **Ctrl+B** shows or hides navigation. Discord requires the Guild Members intent for member pages.
 8. **Disconnect** clears the active credential. It becomes **Cancel** while a REST request or file transfer runs. The Windows DNS resolver can finish after cancellation is requested.
 
-No Discord passwords, browser credentials or personal-account tokens are supported. Tokens are masked, cleared from the edit field when submitted, held in memory only, and cleared on logout, rejected authentication, or shutdown. Secure erasure cannot cover every OS/allocator/TLS copy or crash dump. No credential persistence is implemented.
+For personal sign-in, use **Discord email (browser)** or **OAuth2 access token**. The browser flow signs you in on Discord’s page and works with a modern browser on a second device. Personal sign-in displays your account and its server memberships. In-app chat uses the bot mode described above. [Sign-in setup](docs/LOGIN.md)
+
+Resize the window by dragging its border or use **Maximize**. At narrow widths, servers and channels stack. The optional members pane returns when the window is wide enough.
 
 ## Build and verification
 

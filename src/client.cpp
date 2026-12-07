@@ -4,6 +4,8 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include "gateway.hpp"
+#include "oauth.hpp"
+#include "oauth_loopback.hpp"
 #include <process.h>
 #include <windowsx.h>
 // The production UI uses XP SDK controls. The separately built freestanding
@@ -21,6 +23,7 @@ static bool connected, busy, closing, success,
     thread_view, request_threads, historical, content_intent, modal_action,
     restart_gateway;
 static HANDLE worker_thread;
+enum AccountMode { OFFLINE, BOT, DISCORD_BROWSER, OAUTH_TOKEN };
 static int selected, active, job, theme = 1, fontpoints = 10, serverwidth = 110,
                                   channelwidth = 145, splitdrag,
                                   channel_rows[501], selected_message = -1;
@@ -35,6 +38,19 @@ static W demo[65536], temp[8200], saved_history[65536];
 static const UINT DONE = WM_APP + 1, GATEWAY = WM_APP + 2,
                   TRANSFER = WM_APP + 3;
 static RcGateway gateway;
+static RcOAuthLoopback oauth_listener;
+static RcOAuthAttempt oauth_attempt;
+static RcOAuthSession oauth_session;
+static char oauth_input[RC_OAUTH_SECRET_LIMIT + 1];
+static std::string oauth_url;
+static bool oauth_waiting;
+static DWORD oauth_started, last_oauth_refresh;
+static const UINT AUTH_CALLBACK_TIMER = 2, AUTH_EXPIRY_TIMER = 3;
+static bool personal() {
+  return active == DISCORD_BROWSER || active == OAUTH_TOKEN;
+}
+static void clear_oauth_attempt();
+static bool copytext(PCW text);
 static DWORD typing_started;
 static void handle_gateway();
 static void disconnectui();
@@ -99,90 +115,216 @@ static void setfont() {
   if (old)
     DeleteObject(old);
 }
+static constexpr int MIN_WINDOW_WIDTH = 460, MIN_WINDOW_HEIGHT = 360;
+static constexpr int UI_MARGIN = 8, PANE_GAP = 6;
+static RECT splitter[2];
+static int first_pane_right;
+
+static int clamp_width(int value, int minimum, int maximum) {
+  if (value < minimum)
+    return minimum;
+  return value > maximum ? maximum : value;
+}
+
+static void visible(HWND control, bool show) {
+  // Avoid re-showing children on each sizing event. Preserve their focus.
+  bool shown = (GetWindowLongW(control, GWL_STYLE) & WS_VISIBLE) != 0;
+  if (shown != show)
+    ShowWindow(control, show ? SW_SHOWNA : SW_HIDE);
+}
+
+static int layout_account(int width) {
+  bool id_field =
+      !connected && (selected == BOT || selected == DISCORD_BROWSER);
+  bool credential = !connected && selected != OFFLINE;
+  bool test = id_field;
+  bool cancel = connected || busy || oauth_waiting;
+  HWND id_label = GetDlgItem(mainw, 170), key_label = GetDlgItem(mainw, 171);
+  visible(mode, !connected);
+  visible(login, !connected);
+  visible(testbtn, test);
+  visible(logout, cancel);
+  visible(id_label, id_field);
+  visible(chedit, id_field);
+  visible(key_label, credential);
+  visible(keyedit, credential);
+  visible(accountlabel, connected);
+  visible(gateway_label, connected && active == BOT);
+
+  int right = width - UI_MARGIN;
+  if (cancel) {
+    right -= 90;
+    place(logout, right, 8, 90, 26);
+    right -= PANE_GAP;
+  }
+  if (connected) {
+    int available = right - UI_MARGIN;
+    int name_width = active == BOT ? available / 2 : available;
+    place(accountlabel, UI_MARGIN, 8, name_width, 26);
+    if (active == BOT)
+      place(gateway_label, UI_MARGIN + name_width + PANE_GAP, 8,
+            available - name_width - PANE_GAP, 26);
+    return 40;
+  }
+
+  int button_width = 100;
+  int mode_width = clamp_width(right - UI_MARGIN - button_width - PANE_GAP -
+                                   (test ? 80 + PANE_GAP : 0),
+                               120, 222);
+  place(mode, UI_MARGIN, 8, mode_width, 132);
+  int button_x = UI_MARGIN + mode_width + PANE_GAP;
+  place(login, button_x, 8, button_width, 26);
+  if (test)
+    place(testbtn, button_x + button_width + PANE_GAP, 8, 80, 26);
+
+  int y = 40;
+  if (id_field) {
+    place(id_label, UI_MARGIN, y + 3, 104, 22);
+    place(chedit, 112, y, width - 112 - UI_MARGIN, 24);
+    y += 30;
+  }
+  if (credential) {
+    place(key_label, UI_MARGIN, y + 3, 104, 22);
+    place(keyedit, 112, y, width - 112 - UI_MARGIN, 24);
+    y += 30;
+  }
+  return y;
+}
+
+static void layout_list(HWND label, HWND list, HWND button, bool show, int x,
+                        int top, int width, int bottom) {
+  visible(label, show);
+  visible(list, show);
+  visible(button, show);
+  if (!show)
+    return;
+  place(label, x, top, width, 21);
+  place(list, x, top + 22, width, bottom - top - 50);
+  place(button, x, bottom - 25, width, 25);
+}
+
 static void layout() {
   RECT r;
   GetClientRect(mainw, &r);
-  int w = r.right, h = r.bottom;
-  bool logged = connected;
-  int top = logged ? 39 : 100;
-  ShowWindow(chedit, !logged);
-  ShowWindow(keyedit, !logged);
-  ShowWindow(GetDlgItem(mainw, 170), !logged);
-  ShowWindow(GetDlgItem(mainw, 171), !logged);
-  ShowWindow(mode, !logged);
-  ShowWindow(login, !logged);
-  ShowWindow(testbtn, !logged);
-  ShowWindow(logout, logged || busy);
-  place(mode, 8, 8, 210, 100);
-  place(login, 224, 8, 80, 26);
-  place(testbtn, 310, 8, 80, 26);
-  place(logout, w - 100, 8, 92, 26);
-  place(GetDlgItem(mainw, 170), 8, 43, 104, 22);
-  place(chedit, 112, 40, w - 124, 24);
-  place(GetDlgItem(mainw, 171), 8, 73, 104, 22);
-  place(keyedit, 112, 70, w - 124, 24);
-  place(accountlabel, 8, 8, (w - 112) / 2, 26);
-  place(gateway_label, (w - 112) / 2 + 14, 8, (w - 122) / 2, 26);
-  ShowWindow(gateway_label, logged && active == 1);
-  ShowWindow(accountlabel, logged);
-  int mw = show_members ? 130 : 0;
-  bool sidebars = show_servers && w - mw >= 470;
-  int sw = sidebars ? serverwidth : 0, cw = sidebars ? channelwidth : 0;
-  if (sw + cw > w - mw - 260) {
-    sw = 86;
-    cw = 110;
+  int width = r.right, height = r.bottom;
+  if (width <= 0 || height <= 0)
+    return;
+  int top = layout_account(width);
+  int bottom = height - 33;
+
+  bool identity = connected && personal();
+  bool nav = connected && show_servers;
+  // On narrow windows, stack servers above channels. The optional members
+  // pane reappears automatically when the window has room for it.
+  bool members =
+      connected && !identity && show_members && width >= (nav ? 585 : 430);
+  int member_width = members ? 130 : 0;
+  int right = width - UI_MARGIN - (members ? member_width + PANE_GAP : 0);
+  bool stacked = nav && !identity && right < 514;
+  int x = UI_MARGIN;
+  splitter[0] = splitter[1] = RECT{};
+  first_pane_right = 0;
+
+  HWND server_next = GetDlgItem(mainw, 125);
+  HWND channel_next = GetDlgItem(mainw, 126);
+  int sw = serverwidth, cw = channelwidth;
+  if (nav && stacked) {
+    sw = clamp_width(serverwidth, 108, 166);
+    int middle = top + (bottom - top) / 2 - 3;
+    layout_list(serverlabel, serverlist, server_next, true, x, top, sw, middle);
+    layout_list(channellabel, channellist, channel_next, true, x,
+                middle + PANE_GAP, sw, bottom);
+    splitter[0] = RECT{x + sw, top, x + sw + PANE_GAP, bottom};
+    x += sw + PANE_GAP;
+  } else {
+    if (nav && !identity) {
+      // Preserve at least 260 px for the timeline and its three commands.
+      int pane_budget = right - UI_MARGIN - 2 * PANE_GAP - 260;
+      sw = clamp_width(serverwidth, 88, pane_budget - 106);
+      cw = clamp_width(channelwidth, 106, pane_budget - sw);
+    }
+    layout_list(serverlabel, serverlist, server_next, nav, x, top, sw, bottom);
+    if (nav) {
+      first_pane_right = x + sw;
+      splitter[0] =
+          RECT{first_pane_right, top, first_pane_right + PANE_GAP, bottom};
+      x = first_pane_right + PANE_GAP;
+    }
+    layout_list(channellabel, channellist, channel_next, nav && !identity, x,
+                top, cw, bottom);
+    if (nav && !identity) {
+      splitter[1] = RECT{x + cw, top, x + cw + PANE_GAP, bottom};
+      x += cw + PANE_GAP;
+    }
   }
-  int x = sidebars ? sw + cw + 20 : 8, right = w - mw - 8;
-  place(serverlabel, 8, top, sw, 21);
-  place(serverlist, 8, top + 24, sw, h - top - 84);
-  place(channellabel, sw + 14, top, cw, 21);
-  place(channellist, sw + 14, top + 24, cw, h - top - 84);
-  ShowWindow(serverlabel, sidebars);
-  ShowWindow(serverlist, sidebars);
-  ShowWindow(channellabel, sidebars);
-  ShowWindow(channellist, sidebars);
-  place(GetDlgItem(mainw, 125), 8, h - 53, sw, 24);
-  ShowWindow(GetDlgItem(mainw, 125), sidebars);
-  place(GetDlgItem(mainw, 126), sw + 14, h - 53, cw, 24);
-  ShowWindow(GetDlgItem(mainw, 126), sidebars);
-  place(heading, x, top, right - x, 22);
-  place(topic, x, top + 24, right - x, 20);
-  place(refresh, x, top + 46, 65, 25);
-  place(olderbtn, x + 69, top + 46, 65, 25);
-  place(actionbar, x + 138, top + 46, right - x - 138, 200);
-  place(chat, x, top + 77, right - x, h - top - 210);
-  place(actionlabel, x, h - 127, right - x, 20);
-  place(compose, x, h - 105, right - x - 69, 70);
-  place(sendbtn, right - 65, h - 105, 65, 70);
-  place(memberlabel, w - mw, top, mw - 8, 21);
-  place(memberlist, w - mw, top + 24, mw - 8, h - top - 84);
-  place(GetDlgItem(mainw, 127), w - mw, h - 53, mw - 8, 24);
-  ShowWindow(memberlabel, mw != 0);
-  ShowWindow(memberlist, mw != 0);
-  ShowWindow(GetDlgItem(mainw, 127), mw != 0);
-  place(status, 8, h - 25, w - 16, 20);
+
+  layout_list(memberlabel, memberlist, GetDlgItem(mainw, 127), members,
+              right + PANE_GAP, top, member_width, bottom);
+
+  int chat_width = right - x;
+  bool conversation = connected && !identity;
+  visible(heading, connected);
+  visible(topic, connected);
+  visible(refresh, conversation);
+  visible(olderbtn, conversation);
+  visible(actionbar, conversation);
+  visible(compose, conversation);
+  visible(sendbtn, conversation);
+  visible(actionlabel, conversation);
+  int history_top = top;
+  if (connected) {
+    place(heading, x, top, chat_width, 22);
+    place(topic, x, top + 24, chat_width, 20);
+    history_top += 48;
+  }
+  int history_bottom = bottom;
+  if (conversation) {
+    place(refresh, x, history_top, 65, 25);
+    place(olderbtn, x + 69, history_top, 65, 25);
+    place(actionbar, x + 138, history_top, chat_width - 138, 200);
+    history_top += 31;
+    int compose_height = clamp_width((height - 240) / 3, 36, 70);
+    int compose_top = bottom - compose_height;
+    place(compose, x, compose_top, chat_width - 71, compose_height);
+    place(sendbtn, right - 65, compose_top, 65, compose_height);
+    place(actionlabel, x, compose_top - 21, chat_width, 19);
+    history_bottom = compose_top - 25;
+  }
+  place(chat, x, history_top, chat_width, history_bottom - history_top);
+  place(status, UI_MARGIN, height - 25, width - 2 * UI_MARGIN, 20);
 }
 static void controls() {
   bool live = connected && !busy, chatlive = live && channel_ready;
-  if (!busy)
-    EnableWindow(mode, !connected);
-  EnableWindow(chedit, !connected && !busy && selected == 1);
-  EnableWindow(keyedit, !connected && !busy && selected == 1);
+  EnableWindow(mode, !connected && !busy && !oauth_waiting);
+  EnableWindow(chedit, !connected && !busy && !oauth_waiting &&
+                           (selected == BOT || selected == DISCORD_BROWSER));
+  EnableWindow(keyedit, !connected && !busy &&
+                            (selected == BOT || selected == OAUTH_TOKEN ||
+                             oauth_waiting));
   EnableWindow(login, !connected && !busy);
-  EnableWindow(testbtn, !connected && !busy && selected == 1);
-  EnableWindow(logout, connected || busy);
-  SetWindowTextW(logout, busy ? L"Cancel" : L"Disconnect");
+  EnableWindow(testbtn, !connected && !busy &&
+                            (selected == BOT || selected == DISCORD_BROWSER));
+  EnableWindow(logout, connected || busy || oauth_waiting);
+  SetWindowTextW(logout, busy || oauth_waiting ? L"Cancel" : L"Disconnect");
+  SetWindowTextW(login, selected == DISCORD_BROWSER
+                            ? (oauth_waiting ? L"Finish" : L"Open Discord")
+                            : L"Connect");
+  SetWindowTextW(GetDlgItem(mainw, 125), connected && personal()
+                                             ? L"Reload servers"
+                                             : L"Servers / next");
   EnableWindow(refresh, chatlive);
-  EnableWindow(olderbtn, chatlive && active == 1 && oldest[0] && !pins_page);
+  EnableWindow(olderbtn, chatlive && active == BOT && oldest[0] && !pins_page);
   EnableWindow(compose, chatlive);
   EnableWindow(sendbtn, chatlive);
   EnableWindow(serverlist, live);
-  EnableWindow(channellist, live);
-  EnableWindow(memberlist, live);
+  EnableWindow(channellist, live && !personal());
+  EnableWindow(memberlist, live && !personal());
   EnableWindow(actionbar, chatlive);
-  EnableWindow(GetDlgItem(mainw, 125), live && active == 1);
-  EnableWindow(GetDlgItem(mainw, 126), live && active == 1 && guild[0]);
-  EnableWindow(GetDlgItem(mainw, 127), live && active == 1 && guild[0]);
+  EnableWindow(
+      GetDlgItem(mainw, 125),
+      live && (active == BOT || (personal() && oauth_session.guild_scope)));
+  EnableWindow(GetDlgItem(mainw, 126), live && active == BOT && guild[0]);
+  EnableWindow(GetDlgItem(mainw, 127), live && active == BOT && guild[0]);
 }
 static void readedit(HWND h, char *out, int cap) {
   GetWindowTextW(h, temp, 8200);
@@ -303,7 +445,7 @@ struct HistoryAnchor {
 };
 
 static void handle_gateway() {
-  if (busy || closing || !connected || active != 1 || modal_action)
+  if (busy || closing || !connected || active != BOT || modal_action)
     return;
   std::string state = gateway.state();
   if (state == "Gateway rejected the bot token.") {
@@ -465,7 +607,7 @@ static void transfer_progress(size_t transferred, size_t total) {
 static unsigned __stdcall worker_entry(void *) {
   success = false;
   authfailed = false;
-  if (active == 0) {
+  if (active == OFFLINE) {
     if (job == 3) {
       if (wl(demo) > 55000)
         wc(demo, L"Demo history cleared.\r\n\r\n", 65536);
@@ -477,6 +619,16 @@ static unsigned __stdcall worker_entry(void *) {
     }
     wc(result, demo, 65536);
     success = true;
+  } else if (personal() && job != 4) {
+    if (job == 1)
+      success = oauth_login(oauth_session, oauth_attempt, oauth_input,
+                            active == DISCORD_BROWSER);
+    else if (job == 8) {
+      success = oauth_servers(oauth_session);
+      if (success)
+        err(L"Server memberships refreshed.");
+    } else if (job == 19)
+      success = oauth_refresh(oauth_session);
   } else
     switch (job) {
     case 1:
@@ -538,7 +690,7 @@ static unsigned __stdcall worker_entry(void *) {
       success = download_file(file_url, file_path, transfer_progress);
       break;
     }
-  if (success && active == 1 && (job == 3 || job == 17) && jinit(raw)) {
+  if (success && active == BOT && (job == 3 || job == 17) && jinit(raw)) {
     RcMessage confirmed;
     if (parse_message(0, confirmed)) {
       if (!historical || message_index(confirmed.id) >= 0)
@@ -561,13 +713,127 @@ static void startjob(int j) {
   worker_thread = (HANDLE)_beginthreadex(0, 0, worker_entry, 0, 0, 0);
   if (!worker_thread) {
     busy = false;
+    if (j == 1 && personal()) {
+      oauth_attempt.clear();
+      wipe(oauth_input, sizeof oauth_input);
+    }
     controls();
+    layout();
     status_text(L"Could not start worker.");
   }
 }
+static void stop_oauth_listener() {
+  oauth_listener.close();
+  KillTimer(mainw, AUTH_CALLBACK_TIMER);
+  oauth_waiting = false;
+  oauth_url.clear();
+  SetWindowTextW(keyedit, L"");
+}
+
+static void clear_oauth_attempt() {
+  stop_oauth_listener();
+  oauth_attempt.clear();
+  wipe(oauth_input, sizeof oauth_input);
+}
+
+static void browser_signin(bool copy) {
+  if (!oauth_waiting) {
+    readedit(chedit, oauth_attempt.app, sizeof oauth_attempt.app);
+    if (!idok(oauth_attempt.app)) {
+      status_text(L"Enter your Discord OAuth2 Application ID.");
+      return;
+    }
+    char challenge[44] = {};
+    if (!rc_oauth_pkce(oauth_attempt.state, oauth_attempt.verifier,
+                       challenge)) {
+      oauth_attempt.clear();
+      status_text(L"Could not generate sign-in keys.");
+      return;
+    }
+    oauth_url =
+        "https://discord.com/oauth2/authorize?response_type=code&client_id=";
+    oauth_url += oauth_attempt.app;
+    oauth_url += "&scope=identify%20guilds&redirect_uri=";
+    oauth_url += rc_url_encode(RC_OAUTH_REDIRECT);
+    oauth_url += "&state=";
+    oauth_url += oauth_attempt.state;
+    oauth_url += "&code_challenge_method=S256&code_challenge=";
+    oauth_url += challenge;
+    oauth_listener.open();
+    oauth_started = GetTickCount();
+    oauth_waiting = true;
+    if (!SetTimer(mainw, AUTH_CALLBACK_TIMER, 150, 0))
+      oauth_listener.close();
+    controls();
+    layout();
+  }
+  W url[1024];
+  toW(oauth_url.c_str(), url, sizeof url / sizeof url[0]);
+  if (copy) {
+    bool copied = copytext(url);
+    status_text(copied ? L"Link copied. Approve on Discord, then paste the "
+                         L"callback URL if needed."
+                       : L"Clipboard unavailable. Try Copy link again.");
+  } else if ((INT_PTR)ShellExecuteW(mainw, L"open", url, 0, 0, SW_SHOWNORMAL) <=
+             32) {
+    status_text(
+        L"Browser unavailable. Use Copy link and open it on a modern device.");
+  } else {
+    status_text(L"Sign in on Discord. Paste the callback URL here if it does "
+                L"not return.");
+  }
+}
+
+static void finish_oauth(RcOAuthCallback callback) {
+  if (GetTickCount() - oauth_started >= 300000) {
+    clear_oauth_attempt();
+    controls();
+    layout();
+    status_text(L"Discord sign-in timed out. Start a new sign-in.");
+    return;
+  }
+  if (callback == RC_OAUTH_INVALID) {
+    status_text(L"Paste the full callback URL from this sign-in attempt.");
+    return;
+  }
+  if (callback == RC_OAUTH_DENIED) {
+    clear_oauth_attempt();
+    controls();
+    layout();
+    status_text(L"Discord sign-in was cancelled.");
+    return;
+  }
+  stop_oauth_listener();
+  active = DISCORD_BROWSER;
+  startjob(1);
+}
+
 static void connectui() {
   active = selected;
-  if (active == 1) {
+  if (active == DISCORD_BROWSER) {
+    if (!oauth_waiting)
+      browser_signin(false);
+    else {
+      char callback[RC_OAUTH_CALLBACK_LIMIT + 1];
+      readedit(keyedit, callback, sizeof callback);
+      RcOAuthCallback parsed =
+          rc_oauth_callback(callback, oauth_attempt.state, oauth_attempt.code);
+      wipe(callback, sizeof callback);
+      SetWindowTextW(keyedit, L"");
+      finish_oauth(parsed);
+    }
+    return;
+  }
+  if (active == OAUTH_TOKEN) {
+    readedit(keyedit, oauth_input, sizeof oauth_input);
+    SetWindowTextW(keyedit, L"");
+    if (!rc_oauth_token(oauth_input)) {
+      wipe(oauth_input, sizeof oauth_input);
+      status_text(L"Enter a Discord OAuth2 access token with identify access.");
+      return;
+    }
+  }
+  if (active == BOT) {
     readedit(chedit, channel, 32);
     readedit(keyedit, token, 256);
     SetWindowTextW(keyedit, L"");
@@ -583,6 +849,10 @@ static void connectui() {
 }
 static void disconnectui() {
   gateway.stop();
+  clear_oauth_attempt();
+  oauth_session.clear();
+  last_oauth_refresh = 0;
+  KillTimer(mainw, AUTH_EXPIRY_TIMER);
   restart_gateway = false;
   KillTimer(mainw, 1);
   connected = channel_ready = historical = false;
@@ -604,28 +874,29 @@ static void disconnectui() {
   controls();
   layout();
 }
-static void copytext(PCW text) {
+static bool copytext(PCW text) {
   size_t bytes = (wl(text) + 1) * sizeof(W);
   HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
   if (!data)
-    return;
+    return false;
   void *p = GlobalLock(data);
   if (!p) {
     GlobalFree(data);
-    return;
+    return false;
   }
   memcpy(p, text, bytes);
   GlobalUnlock(data);
+  bool copied = false;
   if (OpenClipboard(mainw)) {
-    EmptyClipboard();
-    if (!SetClipboardData(CF_UNICODETEXT, data))
-      GlobalFree(data);
+    copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
     CloseClipboard();
-  } else
+  }
+  if (!copied)
     GlobalFree(data);
+  return copied;
 }
 static bool select_message() {
-  if (active != 1 || !channel_ready || !message_count)
+  if (active != BOT || !channel_ready || !message_count)
     return false;
   DWORD a = 0, b = 0;
   SendMessageW(chat, EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
@@ -665,7 +936,7 @@ static void send_file() {
 }
 
 static void action(int command) {
-  if (!connected || busy || active != 1 || !channel_ready || modal_action)
+  if (!connected || busy || active != BOT || !channel_ready || modal_action)
     return;
   if (command == 213) {
     file_path[0] = 0;
@@ -690,8 +961,8 @@ static void action(int command) {
   }
   RcMessage &m = messages[selected_message];
   if (command == 201) {
-    copytext(m.text);
-    status_text(L"Message text copied.");
+    status_text(copytext(m.text) ? L"Message text copied."
+                                 : L"Clipboard unavailable.");
     return;
   }
   if (command == 202) {
@@ -705,8 +976,8 @@ static void action(int command) {
     cat(url, m.id, 180);
     W text[180];
     toW(url, text, 180);
-    copytext(text);
-    status_text(L"Message link copied.");
+    status_text(copytext(text) ? L"Message link copied."
+                               : L"Clipboard unavailable.");
     return;
   }
   if (command == 200) {
@@ -886,13 +1157,48 @@ static void reaction_dialog() {
 static void setmode() {
   selected = (int)SendMessageW(mode, CB_GETCURSEL, 0, 0);
   SetWindowTextW(keyedit, L"");
-  status_text(selected == 0 ? L"Offline demo - no Internet required."
-                            : L"Direct verified TLS. Official bot accounts.");
+  SetWindowTextW(chedit, L"");
+  SetWindowTextW(GetDlgItem(mainw, 170), selected == DISCORD_BROWSER
+                                             ? L"Application ID"
+                                             : L"Channel (optional)");
+  SetWindowTextW(GetDlgItem(mainw, 171),
+                 selected == DISCORD_BROWSER ? L"Callback URL"
+                 : selected == OAUTH_TOKEN   ? L"Access token"
+                                             : L"Bot token");
+  SendMessageW(keyedit, EM_SETLIMITTEXT,
+               selected == DISCORD_BROWSER ? RC_OAUTH_CALLBACK_LIMIT
+               : selected == OAUTH_TOKEN   ? RC_OAUTH_SECRET_LIMIT
+                                           : 200,
+               0);
+  SetWindowTextW(testbtn,
+                 selected == DISCORD_BROWSER ? L"Copy link" : L"Test TLS");
+  if (selected == DISCORD_BROWSER) {
+    SetWindowTextW(chat,
+                   L"Sign in with email on Discord.\r\n\r\n"
+                   L"Enter your app's Application ID. Register this redirect "
+                   L"in its OAuth2 settings:"
+                   L"\r\nhttp://127.0.0.1:48731/oauth2/callback\r\n\r\n"
+                   L"Choose Open Discord or Copy link. If your browser is on "
+                   L"another device,"
+                   L" paste the full callback address here and choose Finish.");
+    status_text(L"Email sign-in uses Discord's browser page.");
+  } else if (selected == OAUTH_TOKEN) {
+    SetWindowTextW(chat, L"Sign in with a Discord OAuth2 access token.\r\n\r\n"
+                         L"The identify scope signs you in. The guilds scope "
+                         L"lists your server memberships.");
+    status_text(L"Paste an OAuth2 access token and choose Connect.");
+  } else {
+    SetWindowTextW(chat, L"RetroCord\r\nChoose a connection mode.");
+    status_text(selected == OFFLINE
+                    ? L"Offline demo - no Internet required."
+                    : L"Direct verified TLS. Official bot accounts.");
+  }
   controls();
+  layout();
 }
 static WNDPROC history_proc;
 static LRESULT CALLBACK history_context(HWND h, UINT m, WPARAM w, LPARAM l) {
-  if (m == WM_CONTEXTMENU && active == 1 && connected && channel_ready &&
+  if (m == WM_CONTEXTMENU && active == BOT && connected && channel_ready &&
       !busy) {
     POINT where = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
     if (where.x != -1) {
@@ -921,6 +1227,8 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     SendMessageW(mode, CB_ADDSTRING, 0, (LPARAM)L"Offline demo");
     SendMessageW(mode, CB_ADDSTRING, 0,
                  (LPARAM)L"Direct bot (wolfSSL TLS 1.2)");
+    SendMessageW(mode, CB_ADDSTRING, 0, (LPARAM)L"Discord email (browser)");
+    SendMessageW(mode, CB_ADDSTRING, 0, (LPARAM)L"OAuth2 access token");
     SendMessageW(mode, CB_SETCURSEL, 0, 0);
     ctl(L"STATIC", L"Channel (optional)", 0, 170);
     chedit =
@@ -998,12 +1306,13 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_SIZE:
-    layout();
+    if (w != SIZE_MINIMIZED)
+      layout();
     return 0;
   case WM_GETMINMAXINFO: {
     MINMAXINFO *p = (MINMAXINFO *)l;
-    p->ptMinTrackSize.x = 640;
-    p->ptMinTrackSize.y = 480;
+    p->ptMinTrackSize.x = MIN_WINDOW_WIDTH;
+    p->ptMinTrackSize.y = MIN_WINDOW_HEIGHT;
     return 0;
   }
   case WM_ERASEBKGND: {
@@ -1048,11 +1357,10 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     return TRUE;
   }
   case WM_LBUTTONDOWN: {
-    int x = GET_X_LPARAM(l);
-    if (show_servers && x >= serverwidth + 8 && x < serverwidth + 14)
+    POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    if (PtInRect(&splitter[0], pt))
       splitdrag = 1;
-    else if (show_servers && x >= serverwidth + channelwidth + 14 &&
-             x < serverwidth + channelwidth + 20)
+    else if (PtInRect(&splitter[1], pt))
       splitdrag = 2;
     if (splitdrag)
       SetCapture(h);
@@ -1062,11 +1370,9 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (splitdrag) {
       int x = GET_X_LPARAM(l);
       if (splitdrag == 1)
-        serverwidth = x < 86 ? 86 : x > 180 ? 180 : x;
+        serverwidth = clamp_width(x - UI_MARGIN, 88, 180);
       else
-        channelwidth = x - serverwidth - 14 < 100   ? 100
-                       : x - serverwidth - 14 > 240 ? 240
-                                                    : x - serverwidth - 14;
+        channelwidth = clamp_width(x - first_pane_right - PANE_GAP, 106, 240);
       layout();
     }
     return 0;
@@ -1101,7 +1407,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     break;
   case WM_DROPFILES: {
     HDROP drop = (HDROP)w;
-    bool allowed = connected && active == 1 && channel_ready && !busy &&
+    bool allowed = connected && active == BOT && channel_ready && !busy &&
                    !modal_action && !editing;
     bool one = DragQueryFileW(drop, (UINT)-1, 0, 0) == 1;
     UINT size = allowed && one ? DragQueryFileW(drop, 0, 0, 0) : 0;
@@ -1133,7 +1439,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (id == 301) {
       show_members = !show_members;
       layout();
-      if (show_members && active == 1)
+      if (show_members && active == BOT)
         status_text(L"Members / next requires the Guild Members intent.");
       return 0;
     }
@@ -1158,7 +1464,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
           L"Message Content intent applies on the next live connection.");
       return 0;
     }
-    if (id == 325 && connected && active == 1 && !busy) {
+    if (id == 325 && connected && active == BOT && !busy) {
       if (gateway.running()) {
         restart_gateway = true;
         gateway.stop();
@@ -1171,7 +1477,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (id == 330) {
       MessageBoxW(
           h,
-          L"RetroCord 0.3 development\r\nNative Win32 / verified wolfSSL "
+          L"RetroCord 0.4 development\r\nNative Win32 / verified wolfSSL "
           L"TLS\r\nCtrl+Enter: send; Ctrl+B: sidebars; Ctrl+M: members\r\nF5: "
           L"Latest; Ctrl+L: focus history; Tab: navigate\r\nXP/7 device tests "
           L"pending. Bot accounts only.\r\nVoice/media rendering and full "
@@ -1180,7 +1486,8 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     }
     if (id == 208) {
-      reaction_dialog();
+      if (connected && active == BOT && channel_ready && !busy)
+        reaction_dialog();
       return 0;
     }
     if (id >= 200 && id <= 214) {
@@ -1192,7 +1499,8 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       status_text(L"Cancelling... DNS may need to finish first.");
       return 0;
     }
-    if (id == 100 && notify == CBN_SELCHANGE && !connected && !busy) {
+    if (id == 100 && notify == CBN_SELCHANGE && !connected && !busy &&
+        !oauth_waiting) {
       setmode();
       return 0;
     }
@@ -1210,6 +1518,15 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (id == 120 && notify == LBN_SELCHANGE && connected) {
       int i = (int)SendMessageW(serverlist, LB_GETCURSEL, 0, 0);
       if (i >= 0 && i < guild_count) {
+        if (personal()) {
+          SetWindowTextW(heading, guilds[i].name);
+          W detail[128] = L"Server ID: ";
+          W id_text[32];
+          toW(guilds[i].id, id_text, 32);
+          wa(detail, id_text, 128);
+          SetWindowTextW(topic, detail);
+          return 0;
+        }
         cp(guild, guilds[i].id, 32);
         channel_count = member_count = 0;
         member_more = false;
@@ -1223,7 +1540,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetWindowTextW(compose, L"");
         SetWindowTextW(heading, guilds[i].name);
         SetWindowTextW(chat, L"Select a channel.");
-        if (active == 1)
+        if (active == BOT)
           startjob(6);
         else {
           fill_channels();
@@ -1260,7 +1577,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       clear_action();
       SetWindowTextW(compose, L"");
       channel_ready = false;
-      if (active == 1) {
+      if (active == BOT) {
         SetWindowTextW(chat, L"Loading channel...");
         startjob(7);
       } else {
@@ -1274,9 +1591,16 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (notify == 0) {
       if (id == 104 && !connected)
         connectui();
-      else if (id == 110 && !connected && selected == 1) {
-        active = 1;
+      else if (id == 110 && !connected && selected == BOT) {
+        active = BOT;
         startjob(4);
+      } else if (id == 110 && !connected && selected == DISCORD_BROWSER) {
+        browser_signin(true);
+      } else if (id == 106 && oauth_waiting) {
+        clear_oauth_attempt();
+        controls();
+        layout();
+        status_text(L"Discord sign-in was cancelled.");
       } else if (id == 106 && connected)
         disconnectui();
       else if (id == 105 && connected && channel_ready)
@@ -1285,12 +1609,13 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         startjob(5);
       else if (id == 109)
         sendui();
-      else if (id == 125 && connected && active == 1)
+      else if (id == 125 && connected &&
+               (active == BOT || (personal() && oauth_session.guild_scope)))
         startjob(8);
-      else if (id == 126 && connected && active == 1 && guild[0]) {
+      else if (id == 126 && connected && active == BOT && guild[0]) {
         request_threads = !thread_view;
         startjob(6);
-      } else if (id == 127 && connected && active == 1 && guild[0])
+      } else if (id == 127 && connected && active == BOT && guild[0])
         startjob(9);
     }
     return 0;
@@ -1325,6 +1650,33 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       DestroyWindow(h);
     return 0;
   case WM_TIMER:
+    if (w == AUTH_CALLBACK_TIMER && oauth_waiting && !busy && !modal_action) {
+      if (GetTickCount() - oauth_started >= 300000) {
+        clear_oauth_attempt();
+        controls();
+        layout();
+        status_text(L"Discord sign-in timed out. Start a new sign-in.");
+      } else {
+        RcOAuthCallback callback =
+            oauth_listener.poll(oauth_attempt.state, oauth_attempt.code);
+        if (callback != RC_OAUTH_INVALID)
+          finish_oauth(callback);
+      }
+    }
+    if (w == AUTH_EXPIRY_TIMER && connected && personal() && !busy &&
+        !modal_action) {
+      ULONGLONG now = oauth_now();
+      if (oauth_session.refresh[0] && !oauth_session.refresh_attempted &&
+          oauth_session.expiry <= now + 600000000ULL &&
+          (!last_oauth_refresh ||
+           GetTickCount() - last_oauth_refresh >= 30000)) {
+        last_oauth_refresh = GetTickCount();
+        startjob(19);
+      } else if (oauth_session.expiry <= now) {
+        disconnectui();
+        status_text(L"Discord sign-in expired. Sign in again.");
+      }
+    }
     if (w == 1 && GetTickCount() - typing_started >= 8000) {
       KillTimer(h, 1);
       handle_gateway();
@@ -1369,23 +1721,40 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (job == 1) {
       connected = true;
       clear_action();
-      if (active == 0) {
+      if (active == OFFLINE) {
         channel_ready = true;
         demo_models();
         SetWindowTextW(heading, L"# general (offline)");
         wc(saved_history, result, 65536);
         display_history();
+      } else if (personal()) {
+        fill_servers();
+        SetWindowTextW(heading, L"Discord account");
+        SetWindowTextW(topic, L"Server memberships");
+        SetWindowTextW(chat, L"Signed in to your Discord account.\r\n\r\n"
+                             L"Select a server to see its membership details. "
+                             L"Chat is available in Bot token mode.");
+        SetTimer(h, AUTH_EXPIRY_TIMER, 1000, 0);
       } else {
         fill_servers();
         if (!gateway.start(h, GATEWAY, token, content_intent))
           SetWindowTextW(gateway_label, L"Live connection unavailable");
       }
-      W label[300] = L"Bot: ";
-      wa(label, active == 0 ? L"Offline demo" : account, 300);
+      W label[300];
+      wc(label,
+         personal()      ? L"Discord: "
+         : active == BOT ? L"Bot: "
+                         : L"",
+         300);
+      wa(label,
+         personal()          ? oauth_session.username
+         : active == OFFLINE ? L"Offline demo"
+                             : account,
+         300);
       SetWindowTextW(accountlabel, label);
       layout();
       controls();
-      if (active == 1 && channel[0]) {
+      if (active == BOT && channel[0]) {
         startjob(7);
         return 0;
       }
@@ -1401,7 +1770,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (job == 9)
       fill_members();
     if (job == 2 || job == 5 || job == 7 || job == 13 || job == 16 ||
-        (job == 3 && active == 0)) {
+        (job == 3 && active == OFFLINE)) {
       historical = job == 5 || job == 13 || job == 16;
       if (job == 7) {
         channel_ready = true;
@@ -1411,7 +1780,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       wc(saved_history, result, 65536);
       display_history(!historical);
     }
-    if (active == 1 &&
+    if (active == BOT &&
         (job == 3 || job == 10 || job == 14 || job == 15 || job == 17)) {
       render_messages();
       wc(saved_history, result, 65536);
@@ -1421,8 +1790,9 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       SetWindowTextW(compose, L"");
       clear_action();
     }
-    status_text(active == 0 ? L"Offline demo connected."
-                : job == 1  ? L"Connected. Select a server."
+    status_text(active == OFFLINE ? L"Offline demo connected."
+                : job == 1
+                    ? (personal() ? result : L"Connected. Select a server.")
                 : job == 3  ? L"Message confirmed."
                 : job == 17 ? L"Attachment sent."
                 : job == 10 ? L"Message deleted."
@@ -1450,6 +1820,8 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     break;
   case WM_DESTROY:
     gateway.stop();
+    clear_oauth_attempt();
+    oauth_session.clear();
     wipe(token, sizeof token);
     wipe(message, sizeof message);
     if (font)
@@ -1465,7 +1837,18 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   return DefWindowProcW(h, m, w, l);
 }
+#ifdef RC_OAUTH_TEST
+extern "C" void rc_fixture_transport(unsigned short, const char *);
+#endif
 int main(int argc, char **argv) {
+#ifdef RC_OAUTH_TEST
+  if (argc != 4 || !eq(argv[1], "--oauth-fixture"))
+    return 2;
+  unsigned short fixture_port = (unsigned short)atoi(argv[2]);
+  if (!fixture_port)
+    return 2;
+  rc_fixture_transport(fixture_port, argv[3]);
+#endif
   if (argc == 2 && eq(argv[1], "--self-test"))
     return rc_crypto_selftest();
   inst = GetModuleHandleW(0);
@@ -1478,10 +1861,21 @@ int main(int argc, char **argv) {
   c.lpszClassName = L"RetroCordTLS01";
   if (!RegisterClassW(&c))
     return 2;
+  RECT work;
+  if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+    work = RECT{0, 0, 640, 480};
+  int available_width = work.right - work.left;
+  int available_height = work.bottom - work.top;
+  int width = clamp_width(available_width, MIN_WINDOW_WIDTH, 900);
+  int height = clamp_width(available_height, MIN_WINDOW_HEIGHT, 640);
+  int left =
+      work.left + (available_width > width ? (available_width - width) / 2 : 0);
+  int top = work.top +
+            (available_height > height ? (available_height - height) / 2 : 0);
   HWND h = CreateWindowExW(0, c.lpszClassName,
-                           L"RetroCord 0.3 - Native Discord client",
-                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                           CW_USEDEFAULT, 640, 480, 0, 0, inst, 0);
+                           L"RetroCord 0.4 - Native Discord client",
+                           WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, left, top,
+                           width, height, 0, 0, inst, 0);
   if (!h)
     return 3;
   ShowWindow(h, SW_SHOW);
