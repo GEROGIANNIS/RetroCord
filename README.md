@@ -4,6 +4,14 @@ RetroCord is a portable C++/Win32 client targeting Windows XP SP3 x86 and Window
 
 This is a **0.4 development candidate**. XP and Windows 7 device testing remains pending. See [the compatibility evidence](docs/COMPATIBILITY.md), [MVP](MVP.md) and [roadmap](ROADMAP.md).
 
+## Screenshots
+
+These captures show the sign-in screen and offline demo. They were captured under Wine and do not represent XP or Windows 7 device testing.
+
+![RetroCord sign-in screen](docs/images/retrocord-sign-in.png)
+
+![RetroCord offline demo](docs/images/retrocord-offline-demo.png)
+
 ## Run
 
 1. Extract `dist/RetroCord-0.4-release.zip` on the target machine. Keep `RetroCord.exe` and `trust.pem` together, and set the correct system date/time.
