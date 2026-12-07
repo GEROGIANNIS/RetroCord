@@ -1,15 +1,68 @@
-name: Windows XP x86 candidate
-on: [workflow_dispatch, push]
+name: RetroCord Windows XP and 7 x86 candidate
+on: [workflow_dispatch, push, pull_request]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-i686-win32 autoconf automake libtool pkg-config
-      - run: g++ -std=c++11 -O2 tests/http_test.cpp -o /tmp/http-test && /tmp/http-test
-      - run: bash ci/build.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install pinned cross compiler
+        shell: bash
+        run: |
+          source ci/toolchain.env
+          sudo apt-get update
+          sudo apt-get install -y \
+            "gcc-mingw-w64-base=$MINGW_PACKAGE_VERSION" \
+            "gcc-mingw-w64-i686-win32=$MINGW_PACKAGE_VERSION" \
+            "gcc-mingw-w64-i686-win32-runtime=$MINGW_PACKAGE_VERSION" \
+            "g++-mingw-w64-i686-win32=$MINGW_PACKAGE_VERSION" \
+            "binutils-mingw-w64-i686=$MINGW_BINUTILS_VERSION" \
+            "mingw-w64-common=$MINGW_HEADERS_VERSION" \
+            "mingw-w64-i686-dev=$MINGW_HEADERS_VERSION" \
+            autoconf automake libtool pkg-config zip unzip
+      - name: Sanitized HTTP, JSON, WebSocket and rate-limit tests
+        run: bash ci/test.sh
+      - name: Build and audit release and debug candidates
+        run: bash ci/build.sh
+      - name: Build and audit freestanding offline preview
+        run: sh ci/preview.sh
+      - name: Test XP import and SSE2 rejection
+        run: bash ci/test-pe.sh
+      - name: Verify the portable archives and checksums
+        run: bash ci/verify-dist.sh
+      - name: Install Wine test tools
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y wine wine32:i386 xvfb xauth nodejs openssl
+      - name: Test TLS, bot login validation, Gateway, transfers and native UI under Wine
+        run: |
+          set -o pipefail
+          xvfb-run -a bash ci/test-tls.sh |& tee build/tests/wine.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: RetroCord-XP-candidate
-          path: dist/
+          path: |
+            dist/RetroCord-0.3-*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: RetroCord-offline-preview
+          path: preview/RetroCord-Offline-Preview.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: RetroCord-build-diagnostics
+          path: |
+            dist/**/PE-*.txt
+            dist/**/unsupported-imports.txt
+            dist/**/CPU-review.txt
+            build/preview-audit/*.txt
+            build/tests/*.log
+            build/tls-fixture/*.log

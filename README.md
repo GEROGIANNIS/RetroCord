@@ -1,43 +1,45 @@
-# RetroCord TLS — 0.1 development milestone
+# RetroCord — native legacy Windows Discord bot client
 
-Native C++ Windows XP SP3 / Windows 7 x86 candidate, inspired by ReviveCE. No Python, Electron, .NET, browser or LAN bridge. **This ZIP contains an offline preview executable and the source of the standalone online candidate, not a compiled online executable.** The wolfSSL dependency was not available in the authoring environment; the provided CI workflow has not yet been run. Never give the offline preview any credentials (it exposes no online login mode).
+RetroCord is a portable C++/Win32 client targeting Windows XP SP3 x86 and Windows 7 x86/x64 through WoW64. It uses direct Winsock 2 and statically linked wolfSSL TLS 1.2 with certificate-chain, hostname and SNI checks and an independent `trust.pem`. There is no browser engine, Python, .NET, mandatory proxy or Schannel transport.
 
-## Milestones
+This is a **0.3 development candidate**. XP and Windows 7 device testing remains pending. See [the compatibility evidence](docs/COMPATIBILITY.md), [MVP](MVP.md) and [roadmap](ROADMAP.md).
 
-- M0: native Win32 interface, offline demo, asynchronous worker; preview PE32 built locally, not launched on Windows.
-- M1: IPv4 DNS and Winsock TCP, non-blocking socket, select-based 30-second per-phase deadlines. Legacy gethostbyname runs on a worker; its OS-controlled DNS timeout is not bounded by the application.
-- M2: wolfSSL 5.9.4 TLS 1.2, SNI, required certificate chain and hostname verification, independently supplied roots, no plaintext fallback. Test TLS calls the public `/api/v10/gateway` endpoint without authentication. The TLS error code is displayed for failures; no separate chain/hostname test reporting yet. Not built or device-tested.
-- M3: official Discord bot account verification and one server text channel, newest 20 messages, manual refresh; send plain text with mentions disabled. No Gateway WebSocket, voice, DMs, OAuth2 personal-account messaging, attachments, channel browser or automatic polling. Authentication and messaging not tested live.
+## Run
 
-## Build the online candidate
+1. Extract `dist/RetroCord-0.3-release.zip` on the target machine. Keep `RetroCord.exe` and `trust.pem` together, and set the correct system date/time.
+2. Start the application. The offline demo works without credentials or Internet access.
+3. For Discord, select **Direct bot**, then **Test TLS**. Continue only after a successful verified HTTPS request. Never bypass certificate verification.
+4. Invite a bot from the [Discord Developer Portal](https://discord.com/developers/applications) to a test server. Grant View Channel, Read Message History and Send Messages. Paste the bot token and connect. Select a server and a text channel, or enter a channel ID before connecting.
+5. For live message content, enable the bot's **Message Content Intent** in the Developer Portal, then choose **View → Use Message Content intent** before connecting. **Latest** loads the newest 20 messages and **Older** loads an earlier page. Asterisks mark new activity in other channels.
+6. Click in a message or right-click it for reply, edit, delete, copy, reactions and pin actions. **Actions → Send file** attaches the current draft as a caption. You can also drop one file and confirm the send. **Save first attachment** saves up to 8 MiB from Discord's CDN to a new file.
+7. Use **View** to show the member pane and switch themes or fonts. **Ctrl+Enter** sends the draft, **F5** loads the latest messages, and **Ctrl+B** shows or hides navigation. Discord requires the Guild Members intent for member pages.
+8. **Disconnect** clears the active credential. It becomes **Cancel** while a REST request or file transfer runs. The Windows DNS resolver can finish after cancellation is requested.
 
-1. Extract this archive into a new GitHub repository (including `.github`). Commit and push. In Actions, run **Windows XP x86 candidate** or let push trigger it. This requires an Internet-connected GitHub runner. The build downloads the version-tagged GPL wolfSSL 5.9.4 source. It is not a digest-pinned or fully reproducible toolchain; the actual wolfSSL commit is recorded by the build. Review upstream releases before deploying.
-2. Download `RetroCord-XP-candidate` if the build succeeds, extract `RetroCord.exe` and `trust.pem` to the same folder on the target machine. Inspect `PE-imports.txt`; the automated gate rejects some common unsupported imports, not all. If the build fails, use the Actions log; a failure is not an XP-compatible release. The GitHub workflow is an unverified build recipe.
-3. Set the correct device clock. Run `RetroCord.exe`. Select Direct bot (wolfSSL TLS 1.2) and click **Test TLS**. Only proceed on a successful verified HTTPS request. Never disable verification to work around an old clock or certificate problem.
-4. Create an application and bot at https://discord.com/developers/applications on a modern trusted computer, invite that bot to a server you administer, and grant View Channel, Read Message History and Send Messages in the desired channel. Enable Message Content Intent if applicable. Copy the channel ID via Developer Mode. Enter the official bot token and channel ID, click Connect, then Refresh or Send. Messages are sent as the bot, not as your personal account. No passwords, browser session cookies, or personal account tokens are used. Bot token is kept in active process memory, not persisted; the input is masked and cleared on a login attempt after validation. Windows XP is unsupported and may expose secrets to malware: use a dedicated low-privilege bot and revoke its token after testing. No guarantee of complete in-memory erasure or crash-dump protection.
+No Discord passwords, browser credentials or personal-account tokens are supported. Tokens are masked, cleared from the edit field when submitted, held in memory only, and cleared on logout, rejected authentication, or shutdown. Secure erasure cannot cover every OS/allocator/TLS copy or crash dump. No credential persistence is implemented.
 
-For Linux local cross-build use Ubuntu 22.04 with `g++-mingw-w64-i686-win32 autoconf automake libtool pkg-config`, plus git and make. Run `bash ci/build.sh`. To build the offline preview using Clang and lld-link instead, run `sh ci/preview.sh` on Linux. For parser tests, `g++ -std=c++11 tests/http_test.cpp -o /tmp/http-test && /tmp/http-test`.
+## Build and verification
 
-## Trust and transport
+Use Ubuntu 22.04 and the pinned MinGW **10.3.0 Win32-thread** packages in [ci/toolchain.env](ci/toolchain.env). Newer MinGW runtimes may introduce unsupported imports even with `_WIN32_WINNT=0x0501`. See [BUILDING](docs/BUILDING.md) for exact commands.
 
-`trust/trust.pem` is a snapshot of the local distribution's Mozilla CA root files, not a reviewed Discord-only bundle. It must be kept current via a trusted modern machine. The application loads it from beside the executable and rejects missing/invalid roots, wrong hostnames, and failed TLS handshakes. TLS is pinned to 1.2, no insecure retry. HTTP accepts only identity-encoded Content-Length or chunked bodies, with bounded headers/body; it does not follow redirects or accept EOF-only body framing. 256 KiB decoded body, 512 KiB wire bound, 20 messages per request. No certificate revocation checks are implemented. The exact current Discord certificate chain and TLS configuration were not tested. No alternate-chain workaround from ReviveCE is copied. The trust bundle is intentionally broader than a service-specific bundle to allow CA rotation. Protect its integrity on the target machine.
+```sh
+bash ci/test.sh       # ASan/UBSan HTTP, JSON, rate-limit and mutation tests
+bash ci/build.sh      # pinned static wolfSSL, debug/release, PE audit, source ZIP
+bash ci/test-pe.sh    # verify the gate rejects a Vista-only import
+bash ci/test-tls.sh   # local TLS/RNG tests under Wine; requires Node and OpenSSL
+```
 
-## Device acceptance checklist
+The existing [successful GitHub Actions run](https://github.com/GEROGIANNIS/RetroCord/actions/runs/47786579314) built the original candidate. The [candidate workflow](https://github.com/GEROGIANNIS/RetroCord/actions/workflows/build.yml) publishes artifacts after the build, archive checks, and fixture tests pass. Local outputs include release/debug ZIPs, companion source ZIP, SHA-256 checksums, license notices, build provenance and PE/CPU reports. No remote release is published automatically.
 
-- On clean XP SP3 x86 and Windows 7 SP1, launch candidate without adding runtime DLLs.
-- Test TLS with a correct clock and unmodified trust bundle. Repeat with missing trust file, an unrelated trust root, and incorrect date: no successful request should occur.
-- With a dedicated bot, verify channel, read latest messages, send a harmless message, disconnect. Check UI responsiveness while disconnected from the Internet. Confirm no secrets are saved to disk. Test invalid bot token and permission denial.
-- Verify target CPU capabilities (i486 compiler baseline requested; actual TLS/library instruction requirements unverified). Older Windows releases, XP x64, and pre-SSE machines are not certified.
+## Current limits
 
-## Layout
+The client keeps one bot session and displays one bounded page at a time. Voice and forum channels appear in the sidebar. Text and announcement channels and active threads support chat. Embed details and attachments appear as text. Image previews, media decoding, voice, authorized personal features and video are tracked in [ROADMAP.md](ROADMAP.md).
 
-- `src/client.cpp`, `src/core.hpp`, `src/win.hpp`: Win32 UI, Discord REST and bounded JSON parsing.
-- `src/tls.cpp`: IPv4 Winsock, deadlines, wolfSSL I/O and HTTPS.
-- `src/http.hpp`: bounded HTTP framing.
-- `tests/http_test.cpp`: ten HTTP framing tests.
-- `ci/build.sh`: cross-build, version pin and PE checks.
-- `ci/preview.sh`: locally exercised freestanding offline-preview build.
-- `.github/workflows/build.yml`: candidate CI.
-- `preview/RetroCord-Offline-Preview.exe`: local build; XP subsystem header, no modern runtime imports.
+The REST client uses fresh verified TLS connections and enforces Discord's route and global cooldowns. The separate Gateway connection handles live events and resume. If you are reading older messages or selecting text, **Latest** lets you catch up without the live view interrupting your selection. See [NETWORKING](docs/NETWORKING.md) and [API_LIMITATIONS](docs/API_LIMITATIONS.md).
 
-Sources: https://github.com/wolfSSL/wolfssl/releases/tag/v5.9.4-stable ; https://www.wolfssl.com/documentation/manuals/wolfssl/chapter05.html ; https://discord.com/developers/docs/resources/message ; https://discord.com/developers/docs/events/gateway . The code is supplied under GPL-3.0-or-later for compatibility with the chosen open-source wolfSSL build. The library itself is separately licensed and fetched from upstream. See COPYING.
+## Licensing and architecture
+
+Application: GPL-3.0-or-later; see [LICENSE](LICENSE) and [COPYING](COPYING). wolfSSL 5.9.4 is pinned by commit and distributed under its accompanying GPL terms. Linked GCC runtime uses the GCC Runtime Library Exception. CA data carries Mozilla licensing notices. Keep the companion source archive available alongside the binary archives when redistributing. See [ARCHITECTURE](docs/ARCHITECTURE.md) and [SECURITY](SECURITY.md).
+
+[ReviveCE](https://github.com/GEROGIANNIS/ReviveCE) remains the architectural reference: small native controls, worker-only network operations, verified wolfSSL connections, bounded data and separate build/device-test evidence. Its mail protocols are not copied. wolfSSL alternate-chain validation is enabled after reproducing Discord’s appended cross-signed CA issue; peer-chain and hostname verification remain required.
+
+[Reference clients and feature comparison](docs/REFERENCES.md) records the source review and links the three ignored clones to their upstream revisions.

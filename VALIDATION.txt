@@ -1,14 +1,86 @@
-Local verification:
-10 HTTP parser tests passed (Linux g++).
-Offline preview compiled (Clang / lld-link).
-preview/RetroCord-Offline-Preview.exe: PE32 executable for MS Windows 5.01 (GUI), Intel i386, 4 sections
-MajorSubsystemVersion	5
-MinorSubsystemVersion	1
-	DLL Name: kernel32.dll
-	DLL Name: user32.dll
-	DLL Name: gdi32.dll
-	DLL Name: ws2_32.dll
-Online candidate: not compiled, no live Discord or device tests.
-Trust bundle: local /usr/share/ca-certificates/mozilla/*.crt
-150
-714d457d580922dbf1d0be8bd35ba236a842b50b0072ae791582a19adef772a5  trust/trust.pem
+RetroCord 0.3 development candidate — local evidence, 2026-12-07
+
+Scope and status
+- Original successful GitHub Actions run: 47786579314 at
+  a63d9c7a9c726d0f6908791dfc3bd0ecdc41916f.
+- Current working sources cross-compiled locally on Ubuntu 24.04 using the
+  pinned Ubuntu 22.04 MinGW packages extracted into build/toolchain-xp.
+- Compiler package: 10.3.0-14ubuntu1+24.3, executable reports
+  i686-w64-mingw32-g++ 10-win32 20220113, Win32 threads, MSVCRT.
+- Binutils 2.38; MinGW headers 8.0.0-1.
+- wolfSSL 5.9.4 at 3c5eead44904df64e6a5a1f4ebdce377d35a849a,
+  statically linked, custom I/O, no assembly/system CA loading.
+- This file records local results. Check the workflow run for GitHub Actions results.
+
+Automated host checks: PASS
+- 105 HTTP cases plus output bounds, overflow, rate-limit headers and binary framing checks.
+- WebSocket upgrade, masks, fragmented UTF-8, control frames and rejection cases.
+- 55 JSON cases plus token budgets, UTF-8/surrogate validation, bounded UTF-16
+  decoding and checked decimal 64-bit snowflakes.
+- Fractional rate delays, learned/shared buckets, route/major isolation,
+  global limits, table saturation and 32-bit tick wrap.
+- 50,000 fixed-seed malformed-input mutations through HTTP/JSON parsers and
+  validated string decoding; ASan and UBSan enabled.
+- Shell syntax, JavaScript syntax, repository whitespace and document links.
+
+Executable checks: PASS
+- Release and debug: PE32 x86 GUI, OS/subsystem 5.1.
+- Every import matches the reviewed XP-era allowlist.
+- No SIMD instruction found in linked code. Exception data is kept outside
+  .text so it cannot produce false SIMD matches.
+- Negative fixtures: GetTickCount64 import and SSE2 instructions rejected.
+- CPU-review.txt contains CMOV and other runtime instructions newer than
+  i486. Application/library flags alone do NOT prove an i486 executable.
+- Freestanding offline preview rebuilt with MinGW, no C++ runtime, same PE
+  and instruction gates; Clang/lld branch not rerun.
+- Release executable is approximately 822 KiB. The offline preview is 11264 bytes.
+
+Windows execution under Wine 9.0: PASS
+- Release/debug wolfSSL RNG initialization and two generated blocks.
+- Local TLS 1.2 with trusted root and correct localhost identity.
+- Alternate valid path with an appended cross-signed CA.
+- Required rejection: wrong hostname, unrelated roots, missing roots,
+  expired certificate. No verification-disabled fallback.
+- Cancel interrupts a stalled TLS handshake (about 0.4 seconds observed).
+- Gateway TLS fixture: upgrade, masked Identify and Resume, fragmented event,
+  heartbeat acknowledgement, ping/pong and shutdown.
+- Attachment TLS fixture: validated multipart upload, exact binary chunked
+  download and no bot authorization header on the download.
+- Mock REST core: bot/channel identity checks, history paging, server/channel
+  structure, ordered message model, reply/edit/reaction payloads, pinned
+  messages, attachment metadata and HTTP 401/429.
+- Native release UI: server/channel/member panes, sidebar visibility, theme
+  and font commands at 640x480, offline Unicode connect/send/disconnect,
+  rejected credential clearing and orderly close.
+- Freestanding preview UI: 640x480, offline Unicode connect/send/disconnect
+  and orderly close. It exposes no online authentication mode.
+
+Public service check under Wine: PASS
+- Unauthenticated https://discord.com/api/v10/gateway returned HTTP 200
+  through the Windows binary's verified wolfSSL TLS 1.2 path.
+- Initial ASN_NO_SIGNER_E was reproduced: Discord appended a cross-signed
+  GTS Root R4 whose issuer is absent from the current Mozilla bundle.
+  WOLFSSL_ALT_CERT_CHAINS now selects the valid path to bundled GTS Root R4.
+  Local positive/negative fixtures passed after enabling this option.
+- This check is not a Gateway WebSocket, bot login or message-send test.
+
+Trust bundle
+- Mozilla extract dated 2026-12-03, fetched from curl.se on 2026-12-07.
+- 113 certificates, independently verified against published SHA-256:
+  e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+- Source/provenance and MPL 2.0 notices accompany the candidate.
+
+Not tested / not claimed
+- Windows XP SP3 x86 or Windows 7 x86/x64 in a VM or on physical hardware.
+  User explicitly deferred target-system testing until a machine is ready.
+- Live authenticated bot login, permissions, history, sending, revoked token
+  and server rate limits. No bot credentials were supplied.
+- Minimum CPU, idle/peak RAM, 128/256 MB, single-core CPU, DPI/font coverage,
+  long-duration leaks, complete OOM recovery or full fuzz coverage.
+- Full reference parity remains open. See ROADMAP.md and docs/REFERENCES.md
+  for media preview, OAuth2, notification, voice and video gaps.
+
+Distribution
+- dist/ contains portable release/debug ZIPs and companion source ZIP.
+- Per-file checksums are inside binary ZIPs; dist/SHA256SUMS covers ZIPs.
+- Keep corresponding source available with GPL binary redistribution.
