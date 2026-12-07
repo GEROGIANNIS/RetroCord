@@ -1,0 +1,14 @@
+Local verification:
+10 HTTP parser tests passed (Linux g++).
+Offline preview compiled (Clang / lld-link).
+preview/RetroCord-Offline-Preview.exe: PE32 executable for MS Windows 5.01 (GUI), Intel i386, 4 sections
+MajorSubsystemVersion	5
+MinorSubsystemVersion	1
+	DLL Name: kernel32.dll
+	DLL Name: user32.dll
+	DLL Name: gdi32.dll
+	DLL Name: ws2_32.dll
+Online candidate: not compiled, no live Discord or device tests.
+Trust bundle: local /usr/share/ca-certificates/mozilla/*.crt
+150
+714d457d580922dbf1d0be8bd35ba236a842b50b0072ae791582a19adef772a5  trust/trust.pem
