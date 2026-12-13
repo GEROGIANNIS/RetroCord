@@ -1,150 +1,159 @@
 #pragma once
-#include <cstring>
-#include <string>
+#include "oauth_protocol.hpp"
+#include "win.hpp"
+#include <cstdio>
 
-constexpr unsigned short RC_OAUTH_PORT = 48731;
-constexpr size_t RC_OAUTH_CALLBACK_LIMIT = 2048;
-constexpr size_t RC_OAUTH_SECRET_LIMIT = 512;
-static const char RC_OAUTH_HOST[] = "127.0.0.1:48731";
-static const char RC_OAUTH_PATH[] = "/oauth2/callback";
-static const char RC_OAUTH_REDIRECT[] =
-    "http://127.0.0.1:48731/oauth2/callback";
+class RcOAuthLoopback {
+  SOCKET listener_ = INVALID_SOCKET, peer_ = INVALID_SOCKET;
+  DWORD accepted_ = 0;
+  char header_[4096];
+  int used_ = 0;
 
-inline bool rc_url_unreserved(unsigned char c) {
-  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-         (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
-}
-
-inline bool rc_oauth_token(const char *token) {
-  if (!token || !*token)
-    return false;
-  size_t n = 0;
-  bool padding = false;
-  for (; *token; ++token) {
-    if (++n > RC_OAUTH_SECRET_LIMIT)
-      return false;
-    unsigned char c = *token;
-    if (c == '=') {
-      if (n == 1)
-        return false;
-      padding = true;
-    } else if (padding || !(rc_url_unreserved(c) || c == '+' || c == '/'))
-      return false;
+  void close_peer() {
+    if (peer_ != INVALID_SOCKET)
+      closesocket(peer_);
+    peer_ = INVALID_SOCKET;
+    SecureZeroMemory(header_, sizeof header_);
+    used_ = 0;
   }
-  return true;
-}
 
-inline void rc_url_append(std::string &encoded, const char *value) {
-  static const char hex[] = "0123456789ABCDEF";
-  for (; *value; ++value) {
-    unsigned char c = *value;
-    if (rc_url_unreserved(c))
-      encoded += (char)c;
-    else {
-      encoded += '%';
-      encoded += hex[c >> 4];
-      encoded += hex[c & 15];
+  static bool nonblocking(SOCKET s) {
+    u_long mode = 1;
+    return ioctlsocket(s, FIONBIO, &mode) == 0;
+  }
+
+  bool callback_url(char *url, size_t capacity) const {
+    // Accept a single origin-form GET with the exact loopback Host.
+    if (strncmp(header_, "GET ", 4))
+      return false;
+    const char *path = header_ + 4;
+    const char *line = strstr(path, "\r\n");
+    const char *end = strchr(path, ' ');
+    if (!line || !end || end >= line || line - end != 9 ||
+        (strncmp(end, " HTTP/1.1", 9) && strncmp(end, " HTTP/1.0", 9)))
+      return false;
+    bool host = false;
+    for (const char *p = line + 2; *p && *p != '\r';) {
+      const char *next = strstr(p, "\r\n");
+      if (!next)
+        return false;
+      if (next - p >= 5 && !_strnicmp(p, "Host:", 5)) {
+        if (host)
+          return false;
+        const char *value = p + 5;
+        while (value < next && (*value == ' ' || *value == '\t'))
+          ++value;
+        const char *tail = next;
+        while (tail > value && (tail[-1] == ' ' || tail[-1] == '\t'))
+          --tail;
+        if (tail - value != sizeof RC_OAUTH_HOST - 1 ||
+            memcmp(value, RC_OAUTH_HOST, sizeof RC_OAUTH_HOST - 1))
+          return false;
+        host = true;
+      }
+      p = next + 2;
     }
-  }
-}
-
-inline std::string rc_url_encode(const char *value) {
-  std::string encoded;
-  encoded.reserve(strlen(value) * 3);
-  rc_url_append(encoded, value);
-  return encoded;
-}
-
-inline int rc_url_hex(char c) {
-  if (c >= '0' && c <= '9')
-    return c - '0';
-  if (c >= 'a' && c <= 'f')
-    return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F')
-    return c - 'A' + 10;
-  return -1;
-}
-
-inline bool rc_url_decode(const char *first, const char *last, char *out,
-                          size_t capacity) {
-  size_t count = 0;
-  for (; first < last; ++first) {
-    unsigned char c = *first;
-    if (c == '%') {
-      if (last - first < 3)
-        return false;
-      int high = rc_url_hex(first[1]), low = rc_url_hex(first[2]);
-      if (high < 0 || low < 0)
-        return false;
-      c = (unsigned char)((high << 4) + low);
-      first += 2;
-    } else if (c == '+') {
-      c = ' ';
-    }
-    if (c < 32 || c >= 127 || count + 1 >= capacity)
+    const char scheme[] = "http://";
+    size_t prefix = sizeof scheme - 1 + sizeof RC_OAUTH_HOST - 1;
+    size_t count = (size_t)(end - path);
+    if (!host || prefix + count >= capacity)
       return false;
-    out[count++] = (char)c;
+    memcpy(url, scheme, sizeof scheme - 1);
+    memcpy(url + sizeof scheme - 1, RC_OAUTH_HOST, sizeof RC_OAUTH_HOST - 1);
+    memcpy(url + prefix, path, count);
+    url[prefix + count] = 0;
+    return true;
   }
-  out[count] = 0;
-  return true;
-}
 
-enum RcOAuthCallback { RC_OAUTH_INVALID, RC_OAUTH_DENIED, RC_OAUTH_CODE };
+public:
+  RcOAuthLoopback() = default;
+  RcOAuthLoopback(const RcOAuthLoopback &) = delete;
+  RcOAuthLoopback &operator=(const RcOAuthLoopback &) = delete;
+  ~RcOAuthLoopback() { close(); }
 
-inline RcOAuthCallback
-rc_oauth_callback(const char *value, const char *expected,
-                  char (&code)[RC_OAUTH_SECRET_LIMIT + 1]) {
-  code[0] = 0;
-  if (!value || !expected || !*expected)
-    return RC_OAUTH_INVALID;
-  size_t length = strlen(value);
-  constexpr size_t prefix = sizeof RC_OAUTH_REDIRECT - 1;
-  if (length <= prefix || length > RC_OAUTH_CALLBACK_LIMIT ||
-      strncmp(value, RC_OAUTH_REDIRECT, prefix) || value[prefix] != '?' ||
-      strchr(value, '#'))
-    return RC_OAUTH_INVALID;
+  bool open() {
+    close();
+    listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener_ == INVALID_SOCKET)
+      return false;
+    sockaddr_in local = {};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = htons(RC_OAUTH_PORT);
+    BOOL exclusive = TRUE;
+    // Some XP configurations restrict this option. Never enable address reuse.
+    setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               (const char *)&exclusive, sizeof exclusive);
+    if (!nonblocking(listener_) ||
+        bind(listener_, (const sockaddr *)&local, sizeof local) ||
+        listen(listener_, 2)) {
+      close();
+      return false;
+    }
+    return true;
+  }
 
-  bool state = false, issuer = false, denied = false;
-  const char *code_first = 0, *code_last = 0;
-  const char *p = value + prefix + 1;
-  while (*p) {
-    const char *end = strchr(p, '&');
-    if (!end)
-      end = value + length;
-    const char *sep = (const char *)memchr(p, '=', end - p);
-    char key[64], decoded[RC_OAUTH_SECRET_LIMIT + 1];
-    if (!sep || sep == p || !rc_url_decode(p, sep, key, sizeof key))
+  void close() {
+    close_peer();
+    if (listener_ != INVALID_SOCKET)
+      closesocket(listener_);
+    listener_ = INVALID_SOCKET;
+  }
+
+  RcOAuthCallback poll(const char *state,
+                       char (&code)[RC_OAUTH_SECRET_LIMIT + 1]) {
+    if (listener_ == INVALID_SOCKET)
       return RC_OAUTH_INVALID;
-    if (!strcmp(key, "code")) {
-      if (code_first)
+    if (peer_ == INVALID_SOCKET) {
+      peer_ = accept(listener_, 0, 0);
+      if (peer_ == INVALID_SOCKET)
         return RC_OAUTH_INVALID;
-      code_first = sep + 1;
-      code_last = end;
-    } else if (!strcmp(key, "state")) {
-      if (state || !rc_url_decode(sep + 1, end, decoded, sizeof decoded) ||
-          strcmp(decoded, expected))
+      accepted_ = GetTickCount();
+      if (!nonblocking(peer_)) {
+        close_peer();
         return RC_OAUTH_INVALID;
-      state = true;
-    } else if (!strcmp(key, "iss")) {
-      if (issuer || !rc_url_decode(sep + 1, end, decoded, sizeof decoded) ||
-          strcmp(decoded, "https://discord.com"))
-        return RC_OAUTH_INVALID;
-      issuer = true;
-    } else if (!strcmp(key, "error")) {
-      if (denied || sep + 1 == end)
-        return RC_OAUTH_INVALID;
-      denied = true;
+      }
     }
-    p = *end ? end + 1 : end;
+    if (GetTickCount() - accepted_ >= 2000 ||
+        used_ >= (int)sizeof header_ - 1) {
+      close_peer();
+      return RC_OAUTH_INVALID;
+    }
+    int read = recv(peer_, header_ + used_, sizeof header_ - 1 - used_, 0);
+    if (read <= 0) {
+      if (read == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
+        close_peer();
+      return RC_OAUTH_INVALID;
+    }
+    if (memchr(header_ + used_, 0, read)) {
+      close_peer();
+      return RC_OAUTH_INVALID;
+    }
+    used_ += read;
+    header_[used_] = 0;
+    if (!strstr(header_, "\r\n\r\n"))
+      return RC_OAUTH_INVALID;
+
+    char url[RC_OAUTH_CALLBACK_LIMIT + 1] = {};
+    RcOAuthCallback result = callback_url(url, sizeof url)
+                                 ? rc_oauth_callback(url, state, code)
+                                 : RC_OAUTH_INVALID;
+    SecureZeroMemory(url, sizeof url);
+    const char *body = result == RC_OAUTH_CODE
+                           ? "Discord returned to RetroCord. You can close "
+                             "this tab and check the app."
+                           : "Sign-in did not complete. Return to RetroCord.";
+    char response[400];
+    int length =
+        snprintf(response, sizeof response,
+                 "HTTP/1.1 %s\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                 "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
+                 "Connection: close\r\nContent-Length: %u\r\n\r\n%s",
+                 result == RC_OAUTH_INVALID ? "400 Bad Request" : "200 OK",
+                 (unsigned)strlen(body), body);
+    if (length > 0 && length < (int)sizeof response)
+      send(peer_, response, length, 0);
+    close_peer();
+    return result;
   }
-  if (!state || (denied && code_first))
-    return RC_OAUTH_INVALID;
-  if (denied)
-    return RC_OAUTH_DENIED;
-  if (!code_first || !rc_url_decode(code_first, code_last, code, sizeof code) ||
-      !rc_oauth_token(code)) {
-    code[0] = 0;
-    return RC_OAUTH_INVALID;
-  }
-  return RC_OAUTH_CODE;
-}
+};

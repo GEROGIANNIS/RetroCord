@@ -23,7 +23,7 @@ static bool connected, busy, closing, success,
     thread_view, request_threads, historical, content_intent, modal_action,
     restart_gateway;
 static HANDLE worker_thread;
-enum AccountMode { OFFLINE, BOT, DISCORD_BROWSER, OAUTH_TOKEN, SESSION_TOKEN };
+enum AccountMode { OFFLINE, BOT, DISCORD_BROWSER, OAUTH_TOKEN };
 static int selected, active, job, theme = 1, fontpoints = 10, serverwidth = 110,
                                   channelwidth = 145, splitdrag,
                                   channel_rows[501], selected_message = -1;
@@ -47,8 +47,7 @@ static bool oauth_waiting;
 static DWORD oauth_started, last_oauth_refresh;
 static const UINT AUTH_CALLBACK_TIMER = 2, AUTH_EXPIRY_TIMER = 3;
 static bool personal() {
-  return active == DISCORD_BROWSER || active == OAUTH_TOKEN ||
-         active == SESSION_TOKEN;
+  return active == DISCORD_BROWSER || active == OAUTH_TOKEN;
 }
 static void clear_oauth_attempt();
 static bool copytext(PCW text);
@@ -301,7 +300,7 @@ static void controls() {
                            (selected == BOT || selected == DISCORD_BROWSER));
   EnableWindow(keyedit, !connected && !busy &&
                             (selected == BOT || selected == OAUTH_TOKEN ||
-                             selected == SESSION_TOKEN || oauth_waiting));
+                             oauth_waiting));
   EnableWindow(login, !connected && !busy);
   EnableWindow(testbtn, !connected && !busy &&
                             (selected == BOT || selected == DISCORD_BROWSER));
@@ -621,13 +620,10 @@ static unsigned __stdcall worker_entry(void *) {
     wc(result, demo, 65536);
     success = true;
   } else if (personal() && job != 4) {
-    if (job == 1) {
-      if (active == SESSION_TOKEN)
-        success = oauth_session_login(oauth_session, oauth_input);
-      else
-        success = oauth_login(oauth_session, oauth_attempt, oauth_input,
-                              active == DISCORD_BROWSER);
-    } else if (job == 8) {
+    if (job == 1)
+      success = oauth_login(oauth_session, oauth_attempt, oauth_input,
+                            active == DISCORD_BROWSER);
+    else if (job == 8) {
       success = oauth_servers(oauth_session);
       if (success)
         err(L"Server memberships refreshed.");
@@ -827,15 +823,6 @@ static void connectui() {
       finish_oauth(parsed);
     }
     return;
-  }
-  if (active == SESSION_TOKEN) {
-    readedit(keyedit, oauth_input, sizeof oauth_input);
-    SetWindowTextW(keyedit, L"");
-    if (!rc_oauth_token(oauth_input)) {
-      wipe(oauth_input, sizeof oauth_input);
-      status_text(L"Enter a Discord session token (cookie value) with identify access.");
-      return;
-    }
   }
   if (active == OAUTH_TOKEN) {
     readedit(keyedit, oauth_input, sizeof oauth_input);
@@ -1177,12 +1164,10 @@ static void setmode() {
   SetWindowTextW(GetDlgItem(mainw, 171),
                  selected == DISCORD_BROWSER ? L"Callback URL"
                  : selected == OAUTH_TOKEN   ? L"Access token"
-                 : selected == SESSION_TOKEN ? L"Session token"
                                              : L"Bot token");
   SendMessageW(keyedit, EM_SETLIMITTEXT,
                selected == DISCORD_BROWSER ? RC_OAUTH_CALLBACK_LIMIT
-               : (selected == OAUTH_TOKEN || selected == SESSION_TOKEN)
-                   ? RC_OAUTH_SECRET_LIMIT
+               : selected == OAUTH_TOKEN   ? RC_OAUTH_SECRET_LIMIT
                                            : 200,
                0);
   SetWindowTextW(testbtn,
@@ -1202,9 +1187,6 @@ static void setmode() {
                          L"The identify scope signs you in. The guilds scope "
                          L"lists your server memberships.");
     status_text(L"Paste an OAuth2 access token and choose Connect.");
-  } else if (selected == SESSION_TOKEN) {
-    SetWindowTextW(chat, L"Discord session token sign-in.");
-    status_text(L"Enter a session token and choose Connect.");
   } else {
     SetWindowTextW(chat, L"RetroCord\r\nChoose a connection mode.");
     status_text(selected == OFFLINE
@@ -1247,7 +1229,6 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
                  (LPARAM)L"Direct bot (wolfSSL TLS 1.2)");
     SendMessageW(mode, CB_ADDSTRING, 0, (LPARAM)L"Discord email (browser)");
     SendMessageW(mode, CB_ADDSTRING, 0, (LPARAM)L"OAuth2 access token");
-    SendMessageW(mode, CB_ADDSTRING, 0, (LPARAM)L"Session token (cookie)");
     SendMessageW(mode, CB_SETCURSEL, 0, 0);
     ctl(L"STATIC", L"Channel (optional)", 0, 170);
     chedit =

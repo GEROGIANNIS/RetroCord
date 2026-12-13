@@ -1,3 +1,131 @@
+#pragma once
+#include "browser.hpp"
+#include "oauth_protocol.hpp"
+
+extern "C" int rc_oauth_get(const char *, const char *, char *, int, char *,
+                            int);
+extern "C" int rc_oauth_exchange(const char *, char *, int, char *, int);
+extern "C" int rc_oauth_pkce(char *, char *, char *);
+
+struct RcOAuthSession {
+  char access[RC_OAUTH_SECRET_LIMIT + 1];
+  char refresh[RC_OAUTH_SECRET_LIMIT + 1];
+  char app[32], user[32];
+  W username[256];
+  ULONGLONG expiry;
+  bool guild_scope, refresh_attempted;
+  void clear() { wipe(this, sizeof *this); }
+};
+
+struct RcOAuthAttempt {
+  char app[32], state[44], verifier[44], code[RC_OAUTH_SECRET_LIMIT + 1];
+  void clear() { wipe(this, sizeof *this); }
+};
+
+static ULONGLONG oauth_now() {
+  FILETIME ft;
+  GetSystemTimeAsFileTime(&ft);
+  return ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+static ULONGLONG oauth_expiry(int t) {
+  // Discord sends UTC ISO 8601 with optional fractional seconds.
+  if (t < 0 || jt[t].type != '"')
+    return 0;
+  const char *p = js + jt[t].a + 1;
+  int n = jt[t].b - jt[t].a - 2;
+  if (n < 20 || n > 36)
+    return 0;
+  if (p[4] != '-' || p[7] != '-' || p[10] != 'T' || p[13] != ':' ||
+      p[16] != ':')
+    return 0;
+  int values[6] = {};
+  const int offsets[] = {0, 5, 8, 11, 14, 17};
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < (i == 0 ? 4 : 2); ++j) {
+      char c = p[offsets[i] + j];
+      if (c < '0' || c > '9')
+        return 0;
+      values[i] = values[i] * 10 + c - '0';
+    }
+  }
+  int suffix = 19;
+  if (p[suffix] == '.') {
+    ++suffix;
+    int first_fraction = suffix;
+    while (suffix < n && p[suffix] >= '0' && p[suffix] <= '9')
+      ++suffix;
+    if (suffix == first_fraction)
+      return 0;
+  }
+  if (!((n - suffix == 1 && p[suffix] == 'Z') ||
+        (n - suffix == 6 && !strncmp(p + suffix, "+00:00", 6))))
+    return 0;
+  SYSTEMTIME time = {};
+  time.wYear = (WORD)values[0];
+  time.wMonth = (WORD)values[1];
+  time.wDay = (WORD)values[2];
+  time.wHour = (WORD)values[3];
+  time.wMinute = (WORD)values[4];
+  time.wSecond = (WORD)values[5];
+  FILETIME ft;
+  if (!SystemTimeToFileTime(&time, &ft))
+    return 0;
+  return ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+static bool oauth_get(PC path, PC token) {
+  char diagnostic[256] = {};
+  raw[0] = 0;
+  int status =
+      rc_oauth_get(path, token, raw, RAW, diagnostic, sizeof diagnostic);
+  if (status == 200)
+    return true;
+  if (status == 401) {
+    authfailed = true;
+    err(L"Discord rejected or expired this OAuth2 access token.");
+  } else if (diagnostic[0]) {
+    toW(diagnostic, result, 65536);
+  } else {
+    err(L"Discord denied the identity or server request. Check the granted "
+        L"scopes.");
+  }
+  return false;
+}
+
+static bool oauth_authorization(RcOAuthSession &candidate, PC expected_app,
+                                PC expected_user) {
+  if (!oauth_get("/api/v10/oauth2/@me", candidate.access))
+    return false;
+  if (!jinit(raw)) {
+    err(L"Invalid Discord authorization response.");
+    return false;
+  }
+  int scopes = field(0, "scopes"), user = field(0, "user");
+  bool identify = false;
+  candidate.guild_scope = false;
+  if (scopes >= 0 && jt[scopes].type == '[')
+    for (int i = scopes + 1; i < jt[scopes].end; i = jt[i].end) {
+      identify |= match(i, "identify");
+      candidate.guild_scope |= match(i, "guilds");
+    }
+  candidate.expiry = oauth_expiry(field(0, "expires"));
+  if (!identify || !jid(field(user, "id"), candidate.user) ||
+      !jid(field(field(0, "application"), "id"), candidate.app) ||
+      (expected_app && !eq(candidate.app, expected_app)) ||
+      (expected_user && !eq(candidate.user, expected_user)) ||
+      jtrue(field(user, "bot")) || candidate.expiry <= oauth_now()) {
+    err(L"Expected a valid user authorization with the identify scope.");
+    return false;
+  }
+  jstr(field(user, "global_name"), candidate.username, 256);
+  if (!candidate.username[0])
+    jstr(field(user, "username"), candidate.username, 256);
+  if (!candidate.username[0]) {
+    err(L"Discord did not return an account name.");
+    return false;
+  }
+  return true;
 }
 
 static bool oauth_servers(const RcOAuthSession &session) {
