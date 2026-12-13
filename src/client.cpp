@@ -2024,6 +2024,17 @@ int main(int argc, char **argv) {
     rc_log("App", "Could not create the main window (Win32 %lu)", GetLastError());
     return 3;
   }
+#ifdef RC_OAUTH_TEST
+  // Inspect the menu from its owning process. Wine rejects remote menu handles.
+  HMENU help = GetSubMenu(GetMenu(h), 2);
+  if (!help ||
+      GetMenuState(help, OPEN_DIAGNOSTIC_LOG, MF_BYCOMMAND) == (UINT)-1) {
+    rc_log("UI", "Help menu is missing the Open diagnostic log command");
+    DestroyWindow(h);
+    WSACleanup();
+    return 4;
+  }
+#endif
   rc_log("App", "Main window created (%d x %d)", width, height);
   ShowWindow(h, SW_SHOW);
   UpdateWindow(h);

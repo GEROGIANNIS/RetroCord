@@ -306,8 +306,6 @@ int main(int argc, char **argv) {
     CHECK((style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) ==
           (WS_THICKFRAME | WS_MAXIMIZEBOX));
     CHECK(resize(app, 640, 480));
-    CHECK(GetMenuState(GetSubMenu(GetMenu(app), 2), 331, MF_BYCOMMAND) !=
-          (UINT)-1);
   }
   if (oauth) {
     CHECK(resize(app, 460, 360));
