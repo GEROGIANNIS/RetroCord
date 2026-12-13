@@ -201,11 +201,19 @@ static int account_modes(HWND app) {
        key = GetDlgItem(app, 103), status = GetDlgItem(app, 112),
        servers = GetDlgItem(app, 120), account = GetDlgItem(app, 145),
        chat = GetDlgItem(app, 107), compose = GetDlgItem(app, 108);
+  SendMessageW(mode, CB_SETCURSEL, 4, 0);
+  SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
+  CHECK(set_text(key, L"fixture.rejected-cookie"));
+  SendMessageW(app, WM_COMMAND, 104, 0);
+  CHECK(wait_text(status, L"Discord rejected the session cookie (HTTP 401)"));
+  CHECK(contains(chat, L"Choose Discord email (browser) to sign in."));
+  CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
+
   SendMessageW(mode, CB_SETCURSEL, 3, 0);
   SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
   CHECK(set_text(key, L"fixture.invalid-token"));
   SendMessageW(app, WM_COMMAND, 104, 0);
-  CHECK(wait_text(status, L"Discord rejected"));
+  CHECK(wait_text(status, L"Discord rejected or expired this OAuth2 access token."));
   CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
   CHECK(set_text(key, L"fixture.pasted+token/="));
   SendMessageW(app, WM_COMMAND, 104, 0);
@@ -315,12 +323,16 @@ int main(int argc, char **argv) {
     CHECK(WaitForSingleObject(child.process.hProcess, 5000) == WAIT_OBJECT_0);
     child.window = 0;
     std::string log = diagnostic_log(child.process.dwProcessId);
+    CHECK(log.find("GET User identity: HTTP 401") != std::string::npos);
+    CHECK(log.find("Discord rejected the session cookie (HTTP 401)") !=
+          std::string::npos);
     CHECK(log.find("GET OAuth authorization: HTTP 401") != std::string::npos);
     CHECK(log.find("Connect: authentication rejected") != std::string::npos);
     CHECK(log.find("Browser callback accepted") != std::string::npos);
     CHECK(log.find("POST OAuth token exchange: HTTP 200") != std::string::npos);
     CHECK(log.find("Refresh sign-in: completed") != std::string::npos);
     CHECK(log.find("RetroCord exited") != std::string::npos);
+    CHECK(log.find("fixture.rejected-cookie") == std::string::npos);
     CHECK(log.find("fixture.invalid-token") == std::string::npos);
     CHECK(log.find("fixture.pasted+token/=") == std::string::npos);
     CHECK(log.find("fixture_") == std::string::npos);

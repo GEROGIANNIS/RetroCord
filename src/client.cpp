@@ -666,7 +666,7 @@ static unsigned __stdcall worker_entry(void *) {
                     : oauth_login(oauth_session, oauth_attempt, oauth_input,
                                   active == DISCORD_BROWSER);
     else if (job == 8) {
-      success = oauth_servers(oauth_session);
+      success = oauth_servers(oauth_session, active == SESSION_TOKEN);
       if (success)
         err(L"Server memberships refreshed.");
     } else if (job == 19)
@@ -1830,6 +1830,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       W error[1024];
       wc(error, result, 1024);
       disconnectui();
+      SetWindowTextW(chat, error);
       status_text(error);
       return 0;
     }

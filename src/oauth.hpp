@@ -74,7 +74,7 @@ static ULONGLONG oauth_expiry(int t) {
   return ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
 }
 
-static bool oauth_get(PC path, PC token) {
+static bool oauth_get(PC path, PC token, bool session_cookie = false) {
   char diagnostic[256] = {};
   raw[0] = 0;
   int status =
@@ -83,7 +83,10 @@ static bool oauth_get(PC path, PC token) {
     return true;
   if (status == 401) {
     authfailed = true;
-    err(L"Discord rejected or expired this OAuth2 access token.");
+    err(session_cookie
+            ? L"Discord rejected the session cookie (HTTP 401). Choose "
+              L"Discord email (browser) to sign in."
+            : L"Discord rejected or expired this OAuth2 access token.");
   } else if (diagnostic[0]) {
     toW(diagnostic, result, 65536);
   } else {
@@ -137,7 +140,7 @@ static const ULONGLONG RC_SESSION_LIFETIME = 864000000000ULL;
 // Discord returns no scope or expiry for it, so the identity call is checked on
 // the user endpoint and the account is accepted only when it is a user.
 static bool oauth_session_identity(RcOAuthSession &candidate) {
-  if (!oauth_get("/api/v10/users/@me", candidate.access))
+  if (!oauth_get("/api/v10/users/@me", candidate.access, true))
     return false;
   if (!jinit(raw)) {
     err(L"Invalid Discord identity response.");
@@ -161,12 +164,14 @@ static bool oauth_session_identity(RcOAuthSession &candidate) {
   return true;
 }
 
-static bool oauth_servers(const RcOAuthSession &session) {
+static bool oauth_servers(const RcOAuthSession &session,
+                          bool session_cookie = false) {
   if (!session.guild_scope) {
     err(L"Signed in. The guilds scope is required to list your servers.");
     return true;
   }
-  if (!oauth_get("/api/v10/users/@me/guilds?limit=200", session.access))
+  if (!oauth_get("/api/v10/users/@me/guilds?limit=200", session.access,
+                 session_cookie))
     return false;
   if (!parse_guilds())
     return false;
@@ -269,7 +274,7 @@ static bool oauth_session_login(RcOAuthSession &session, char *pasted_token) {
   wipe(pasted_token, RC_OAUTH_SECRET_LIMIT + 1);
   if (ok) {
     session = candidate;
-    if (!oauth_servers(session) && !authfailed)
+    if (!oauth_servers(session, true) && !authfailed)
       err(L"Signed in. Use Reload servers to retry the server list.");
     ok = !authfailed;
   }
