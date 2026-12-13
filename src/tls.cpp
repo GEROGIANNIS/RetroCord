@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include "diagnostics.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "rate_limit.hpp"
@@ -87,8 +88,14 @@ static int send_cb(WOLFSSL *, char *b, int len, void *arg) {
   return e == WSAEWOULDBLOCK || e == WSAEINTR ? WOLFSSL_CBIO_ERR_WANT_WRITE
                                               : WOLFSSL_CBIO_ERR_GENERAL;
 }
-static int fail(char *d, int cap, const char *stage, int code = 0) {
-  if (is_cancelled())
+static int fail(char *d, int cap, const char *stage, int code = 0,
+                bool cancelled = is_cancelled()) {
+  const char *outcome = cancelled ? "cancelled" : "failed";
+  if (code)
+    rc_log("Transport", "%s: %s (code %d)", stage, outcome, code);
+  else
+    rc_log("Transport", "%s: %s", stage, outcome);
+  if (cancelled)
     stage = "Operation cancelled";
   if (d && cap > 0) {
     if (code)
@@ -121,8 +128,18 @@ struct Session {
 static bool open_tcp(Session &t, const char *destination, unsigned short port) {
   // Legacy resolver is worker-only. Its OS-controlled DNS deadline cannot be
   // cancelled; cancellation is checked immediately after the resolver returns.
+  DWORD started = GetTickCount();
   hostent *h = gethostbyname(destination);
-  if (!h || h->h_addrtype != AF_INET || h->h_length != 4 || stopped(t.net))
+  if (!h) {
+    rc_log("DNS", "Lookup failed (Winsock %d)", WSAGetLastError());
+    return false;
+  }
+  if (h->h_addrtype != AF_INET || h->h_length != 4) {
+    rc_log("DNS", "Lookup did not return IPv4 addresses");
+    return false;
+  }
+  rc_log("DNS", "IPv4 lookup completed in %lu ms", GetTickCount() - started);
+  if (stopped(t.net))
     return false;
   t.net.start = GetTickCount();
   for (int i = 0; h->h_addr_list[i] && i < 8 && !stopped(t.net) &&
@@ -131,23 +148,47 @@ static bool open_tcp(Session &t, const char *destination, unsigned short port) {
     if (t.net.s != INVALID_SOCKET)
       closesocket(t.net.s);
     t.net.s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (t.net.s == INVALID_SOCKET)
+    if (t.net.s == INVALID_SOCKET) {
+      rc_log("TCP", "Socket creation failed (Winsock %d)", WSAGetLastError());
       continue;
+    }
     u_long m = 1;
-    if (ioctlsocket(t.net.s, FIONBIO, &m))
+    if (ioctlsocket(t.net.s, FIONBIO, &m)) {
+      rc_log("TCP", "Could not set nonblocking mode (Winsock %d)",
+             WSAGetLastError());
       continue;
+    }
     sockaddr_in a = {};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     memcpy(&a.sin_addr, h->h_addr_list[i], 4);
-    if (connect(t.net.s, (sockaddr *)&a, sizeof a) == 0)
-      return true;
-    int e = WSAGetLastError();
-    if ((e != WSAEWOULDBLOCK && e != WSAEINPROGRESS) || !ready(t.net, true))
-      continue;
-    int err = 0, len = sizeof err;
-    if (!getsockopt(t.net.s, SOL_SOCKET, SO_ERROR, (char *)&err, &len) && !err)
-      return true;
+    if (connect(t.net.s, (sockaddr *)&a, sizeof a) != 0) {
+      int error = WSAGetLastError();
+      if (error != WSAEWOULDBLOCK && error != WSAEINPROGRESS) {
+        rc_log("TCP", "Connect failed (Winsock %d)", error);
+        continue;
+      }
+      if (!ready(t.net, true)) {
+        const char *reason = stopped(t.net) ? "cancelled"
+                             : t.net.socket_error ? "socket error"
+                                                  : "timed out";
+        rc_log("TCP", "Connect wait ended: %s", reason);
+        continue;
+      }
+      int len = sizeof error;
+      if (getsockopt(t.net.s, SOL_SOCKET, SO_ERROR, (char *)&error, &len)) {
+        rc_log("TCP", "Could not read connect status (Winsock %d)",
+               WSAGetLastError());
+        continue;
+      }
+      if (error) {
+        rc_log("TCP", "Connect failed (Winsock %d)", error);
+        continue;
+      }
+    }
+    rc_log("TCP", "Connected on port %u in %lu ms", (unsigned)port,
+           GetTickCount() - t.net.start);
+    return true;
   }
   return false;
 }
@@ -181,24 +222,38 @@ static bool initialize_wolfssl() {
 }
 static bool setup_tls(Session &t, const char *name, const char *ca) {
   t.net.start = GetTickCount();
-  if (!initialize_wolfssl())
+  if (!initialize_wolfssl()) {
+    rc_log("TLS", "wolfSSL initialization failed");
     return false;
+  }
   t.ctx = wolfSSL_CTX_new(wolfTLSv1_2_client_method());
-  if (!t.ctx)
+  if (!t.ctx) {
+    rc_log("TLS", "Could not allocate a TLS 1.2 context");
     return false;
-  if (wolfSSL_CTX_load_verify_locations(t.ctx, ca, 0) != WOLFSSL_SUCCESS)
+  }
+  int trust = wolfSSL_CTX_load_verify_locations(t.ctx, ca, 0);
+  if (trust != WOLFSSL_SUCCESS) {
+    rc_log("TLS", "Could not load the trust bundle (wolfSSL %d)", trust);
     return false;
+  }
   wolfSSL_CTX_set_verify(t.ctx, WOLFSSL_VERIFY_PEER, 0);
   wolfSSL_CTX_SetIORecv(t.ctx, recv_cb);
   wolfSSL_CTX_SetIOSend(t.ctx, send_cb);
   t.ssl = wolfSSL_new(t.ctx);
-  if (!t.ssl)
+  if (!t.ssl) {
+    rc_log("TLS", "Could not allocate a TLS session");
     return false;
+  }
   wolfSSL_SetIOReadCtx(t.ssl, &t.net);
   wolfSSL_SetIOWriteCtx(t.ssl, &t.net);
-  return wolfSSL_UseSNI(t.ssl, WOLFSSL_SNI_HOST_NAME, name,
-                        (unsigned short)strlen(name)) == WOLFSSL_SUCCESS &&
-         wolfSSL_check_domain_name(t.ssl, name) == WOLFSSL_SUCCESS;
+  if (wolfSSL_UseSNI(t.ssl, WOLFSSL_SNI_HOST_NAME, name,
+                     (unsigned short)strlen(name)) != WOLFSSL_SUCCESS ||
+      wolfSSL_check_domain_name(t.ssl, name) != WOLFSSL_SUCCESS) {
+    rc_log("TLS", "Could not configure SNI or hostname verification");
+    return false;
+  }
+  rc_log("TLS", "Trust bundle loaded. Starting verified TLS 1.2 handshake");
+  return true;
 }
 struct ResponseWire {
   std::string bytes;
@@ -228,6 +283,7 @@ static int exchange(Session &t, std::string &req, char *out, int cap,
     return fail(diagnostic, dc, "TLS / certificate / hostname",
                 wolfSSL_get_error(t.ssl, k));
   }
+  rc_log("TLS", "Handshake completed with peer and hostname verification");
   t.net.start = GetTickCount();
   const char *parts[] = {req.data(), file, trailer};
   size_t lengths[] = {req.size(), file_size, strlen(trailer)};
@@ -253,7 +309,7 @@ static int exchange(Session &t, std::string &req, char *out, int cap,
   if (!req.empty())
     SecureZeroMemory(&req[0], req.size());
   if (!written)
-    return fail(diagnostic, dc, "HTTPS write");
+    return fail(diagnostic, dc, "HTTPS write", wolfSSL_get_error(t.ssl, k));
   ResponseWire response(sensitive);
   std::string &wire = response.bytes;
   size_t last_progress = 0;
@@ -329,6 +385,25 @@ extern "C" void rc_fixture_transport(unsigned short port, const char *ca) {
 }
 
 #endif
+static const char *request_name(const char *path, bool bearer, bool form,
+                                bool upload) {
+  // Match fixed resources for diagnostics. Never emit path or query text.
+  if (form)
+    return "OAuth token exchange";
+  if (upload)
+    return "Attachment upload";
+  if (!strcmp(path, "/api/v10/oauth2/@me"))
+    return "OAuth authorization";
+  if (!strcmp(path, "/api/v10/users/@me"))
+    return bearer ? "User identity" : "Bot identity";
+  const char guilds[] = "/api/v10/users/@me/guilds";
+  if (!strncmp(path, guilds, sizeof guilds - 1))
+    return bearer ? "User memberships" : "Bot memberships";
+  if (!strcmp(path, "/api/v10/gateway"))
+    return "TLS test";
+  return "Discord API";
+}
+
 static int request(const char *method, const char *path, const char *token,
                    const char *post, char *out, int cap, char *diagnostic,
                    int dc, const char *file = 0, size_t file_size = 0,
@@ -343,6 +418,9 @@ static int request(const char *method, const char *path, const char *token,
        strcmp(method, "PUT")) ||
       !valid_request(path, token, bearer) || (post && strlen(post) > 50000))
     return fail(diagnostic, dc, "Invalid request");
+  const char *name = request_name(path, bearer, form, boundary != 0);
+  DWORD started = GetTickCount();
+  rc_log("REST", "%s %s started", method, name);
   std::string route = bearer || form ? "OAuth " : "";
   route += method;
   route += ' ';
@@ -374,6 +452,8 @@ static int request(const char *method, const char *path, const char *token,
   }
   uint32_t wait = limits.wait(route, major, GetTickCount());
   if (wait) {
+    rc_log("REST", "%s %s delayed by rate limit (%lu ms remaining)", method,
+           name, (unsigned long)wait);
     if (diagnostic && dc > 0)
       snprintf(diagnostic, dc, "Discord rate limit: retry in %lu seconds.",
                (unsigned long)((wait + 999) / 1000));
@@ -436,14 +516,22 @@ static int request(const char *method, const char *path, const char *token,
   int status = exchange(t, req, out, cap, meta, diagnostic, dc, 0, file,
                         file_size, trailer.c_str(), progress, form);
   if (status > 0) {
+    rc_log("REST", "%s %s: HTTP %d (%lu ms)", method, name, status,
+           GetTickCount() - started);
     if (status == 429)
       rate_body(meta, out);
     limits.update(route, major, status, meta, GetTickCount());
-    if (status == 429 && diagnostic && dc > 0)
-      snprintf(
-          diagnostic, dc, "Discord rate limit: retry in %lu seconds.",
-          (unsigned long)((limits.wait(route, major, GetTickCount()) + 999) /
-                          1000));
+    if (status == 429) {
+      unsigned long seconds =
+          (unsigned long)((limits.wait(route, major, GetTickCount()) + 999) / 1000);
+      rc_log("REST", "Discord rate limit: retry in %lu seconds", seconds);
+      if (diagnostic && dc > 0)
+        snprintf(diagnostic, dc, "Discord rate limit: retry in %lu seconds.",
+                 seconds);
+    }
+  } else {
+    rc_log("REST", "%s %s ended without an HTTP response (%lu ms)", method, name,
+           GetTickCount() - started);
   }
   return status;
 }
@@ -575,8 +663,12 @@ static bool ws_write(WsSession &s, const std::string &bytes) {
                           (int)(bytes.size() - sent));
     if (n > 0)
       sent += n;
-    else if (!retry(s.tls, n))
+    else if (!retry(s.tls, n)) {
+      rc_log("Gateway", "TLS write %s (wolfSSL %d)",
+             stopped(s.tls.net) ? "cancelled" : "failed",
+             wolfSSL_get_error(s.tls.ssl, n));
       return false;
+    }
   }
   return true;
 }
@@ -595,8 +687,9 @@ static void *ws_open_at(const char *destination, const char *name,
                         unsigned short port, const char *ca, char *diagnostic,
                         int dc) {
   WsSession *s = new WsSession;
+  rc_log("Gateway", "Opening verified WebSocket connection");
   if (!open_tcp(s->tls, destination, port) || !setup_tls(s->tls, name, ca)) {
-    fail(diagnostic, dc, "Gateway DNS / TCP / TLS setup");
+    fail(diagnostic, dc, "Gateway DNS / TCP / TLS setup", 0, stopped(s->tls.net));
     delete s;
     return 0;
   }
@@ -604,14 +697,24 @@ static void *ws_open_at(const char *destination, const char *name,
   do {
     k = wolfSSL_connect(s->tls.ssl);
   } while (k != WOLFSSL_SUCCESS && retry(s->tls, k));
-  if (k != WOLFSSL_SUCCESS || wc_InitRng(&s->rng)) {
-    fail(diagnostic, dc, "Gateway certificate / hostname / TLS");
+  if (k != WOLFSSL_SUCCESS) {
+    fail(diagnostic, dc, "Gateway certificate / hostname / TLS",
+         wolfSSL_get_error(s->tls.ssl, k), stopped(s->tls.net));
+    delete s;
+    return 0;
+  }
+  rc_log("TLS", "Gateway handshake completed with peer and hostname verification");
+  int rng_error = wc_InitRng(&s->rng);
+  if (rng_error) {
+    fail(diagnostic, dc, "Gateway RNG setup", rng_error, stopped(s->tls.net));
     delete s;
     return 0;
   }
   s->rng_ok = true;
   unsigned char random[16], digest[20];
-  if (wc_RNG_GenerateBlock(&s->rng, random, sizeof random)) {
+  rng_error = wc_RNG_GenerateBlock(&s->rng, random, sizeof random);
+  if (rng_error) {
+    fail(diagnostic, dc, "WebSocket key generation", rng_error, stopped(s->tls.net));
     delete s;
     return 0;
   }
@@ -626,6 +729,7 @@ static void *ws_open_at(const char *destination, const char *name,
     wc_ShaFree(&sha);
   }
   if (hash) {
+    fail(diagnostic, dc, "WebSocket accept digest", hash, stopped(s->tls.net));
     delete s;
     return 0;
   }
@@ -636,7 +740,7 @@ static void *ws_open_at(const char *destination, const char *name,
              "Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " +
              key + "\r\nUser-Agent: RetroCord/0.3\r\n\r\n";
   if (!ws_write(*s, request)) {
-    fail(diagnostic, dc, "WebSocket upgrade write");
+    fail(diagnostic, dc, "WebSocket upgrade write", 0, stopped(s->tls.net));
     delete s;
     return 0;
   }
@@ -648,7 +752,8 @@ static void *ws_open_at(const char *destination, const char *name,
     if (n <= 0) {
       if (retry(s->tls, n))
         continue;
-      fail(diagnostic, dc, "WebSocket upgrade read");
+      fail(diagnostic, dc, "WebSocket upgrade read",
+           wolfSSL_get_error(s->tls.ssl, n), stopped(s->tls.net));
       delete s;
       return 0;
     }
@@ -656,11 +761,12 @@ static void *ws_open_at(const char *destination, const char *name,
     size_t consumed = 0;
     int result = rc_ws_upgrade(wire, accept, consumed);
     if (result < 0) {
-      fail(diagnostic, dc, "WebSocket upgrade validation");
+      fail(diagnostic, dc, "WebSocket upgrade validation", 0, stopped(s->tls.net));
       delete s;
       return 0;
     }
     if (result > 0) {
+      rc_log("Gateway", "WebSocket upgrade completed (HTTP 101)");
       s->pending = wire.substr(consumed);
       return s;
     }
@@ -669,7 +775,8 @@ static void *ws_open_at(const char *destination, const char *name,
 extern "C" void *rc_ws_open(const char *name, char *diagnostic, int dc) {
   char ca[MAX_PATH];
   if (!gateway_host(name) || !trust_path(ca, sizeof ca)) {
-    fail(diagnostic, dc, "Invalid Gateway host / trust path");
+    fail(diagnostic, dc, "Invalid Gateway host / trust path", 0,
+         InterlockedCompareExchange(&gateway_cancelled, 0, 0) != 0);
     return 0;
   }
   return ws_open_at(name, name, 443, ca, diagnostic, dc);
@@ -693,10 +800,13 @@ extern "C" int rc_ws_read(void *connection, char *out, int cap) {
   if (n > 0)
     return n;
   int error = wolfSSL_get_error(s.tls.ssl, n);
-  return !stopped(s.tls.net) && (error == WOLFSSL_ERROR_WANT_READ ||
-                                 error == WOLFSSL_ERROR_WANT_WRITE)
-             ? 0
-             : -1;
+  bool cancelled = stopped(s.tls.net);
+  if (!cancelled &&
+      (error == WOLFSSL_ERROR_WANT_READ || error == WOLFSSL_ERROR_WANT_WRITE))
+    return 0;
+  rc_log("Gateway", "TLS read %s (wolfSSL %d)", cancelled ? "cancelled" : "ended",
+         error);
+  return -1;
 }
 extern "C" int rc_ws_send(void *connection, unsigned op, const char *body,
                           int size) {
@@ -704,8 +814,12 @@ extern "C" int rc_ws_send(void *connection, unsigned op, const char *body,
     return 0;
   WsSession &s = *(WsSession *)connection;
   unsigned char mask[4];
-  if (wc_RNG_GenerateBlock(&s.rng, mask, 4))
+  int error = wc_RNG_GenerateBlock(&s.rng, mask, 4);
+  if (error) {
+    rc_log("Gateway", "Could not generate WebSocket frame mask (wolfSSL %d)",
+           error);
     return 0;
+  }
   std::string payload(body, size);
   std::string frame = rc_ws_frame(op, payload, mask);
   if (!payload.empty())
@@ -780,6 +894,8 @@ extern "C" int rc_download(const char *url, char *out, int cap, size_t *size,
     if (*p <= 32 || *p >= 127 || *p == '#' || *p == '\\')
       return fail(diagnostic, dc, "Invalid Discord CDN path");
   const char cdn[] = "cdn.discordapp.com";
+  DWORD started = GetTickCount();
+  rc_log("Transfer", "Discord CDN download started");
   Session tls;
   char ca[MAX_PATH];
   const char *destination = cdn, *identity = cdn, *roots = ca;
@@ -801,8 +917,12 @@ extern "C" int rc_download(const char *url, char *out, int cap, size_t *size,
   header += " HTTP/1.1\r\nHost: cdn.discordapp.com\r\n"
             "Accept-Encoding: identity\r\nConnection: close\r\n\r\n";
   RcHttpMeta meta;
-  return exchange(tls, header, out, cap, meta, diagnostic, dc, size, 0, 0, "",
-                  progress);
+  int status = exchange(tls, header, out, cap, meta, diagnostic, dc, size, 0, 0,
+                        "", progress);
+  if (status > 0)
+    rc_log("Transfer", "Discord CDN download: HTTP %d (%lu ms)", status,
+           GetTickCount() - started);
+  return status;
 }
 
 #ifdef RC_TLS_TEST

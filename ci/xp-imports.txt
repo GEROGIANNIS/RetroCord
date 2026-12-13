@@ -217,3 +217,12 @@ ws2_32.dll setsockopt
 user32.dll PtInRect
 user32.dll SystemParametersInfoW
 user32.dll GetWindowLongW
+comdlg32.dll CommDlgExtendedError
+kernel32.dll CreateDirectoryW
+kernel32.dll CreateMutexW
+kernel32.dll GetCurrentProcessId
+kernel32.dll GetSystemDirectoryW
+kernel32.dll GetSystemTime
+kernel32.dll MoveFileExW
+kernel32.dll ReleaseMutex
+shell32.dll SHGetFolderPathW

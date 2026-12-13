@@ -1,5 +1,6 @@
 #define UNICODE
 #define _UNICODE
+#include "diagnostics.hpp"
 #include "files.hpp"
 #include <commdlg.h>
 #include <shellapi.h>
@@ -46,6 +47,32 @@ static std::string oauth_url;
 static bool oauth_waiting;
 static DWORD oauth_started, last_oauth_refresh;
 static const UINT AUTH_CALLBACK_TIMER = 2, AUTH_EXPIRY_TIMER = 3;
+static const int OPEN_DIAGNOSTIC_LOG = 331;
+static const char *mode_name(int account_mode) {
+  static const char *const names[] = {
+      "Offline demo", "Direct bot", "Discord email (browser)",
+      "OAuth2 access token", "Session token (cookie)"};
+  return account_mode >= 0 && account_mode < (int)ARRAYSIZE(names)
+             ? names[account_mode]
+             : "Unknown mode";
+}
+
+static const char *job_name() {
+  // Indices match the jobs handled by worker_entry.
+  static const char *const names[] = {
+      "Unknown job", "Connect", "Load latest messages", "Send message",
+      "Test TLS", "Load older messages", "Load channels", "Open channel",
+      "Load servers", "Load members", "Delete message", "Add reaction",
+      "Remove reaction", "Load pinned messages", "Pin message", "Unpin message",
+      "Jump to message", "Upload attachment", "Download attachment",
+      "Refresh sign-in", "Connect"};
+  if (job == 3 && editing)
+    return "Edit message";
+  if (job == 6 && request_threads)
+    return "Load active threads";
+  return job > 0 && job < (int)ARRAYSIZE(names) ? names[job] : names[0];
+}
+
 static bool personal() {
   return active == DISCORD_BROWSER || active == OAUTH_TOKEN ||
          active == SESSION_TOKEN;
@@ -60,6 +87,8 @@ static void controls();
 static HWND ctl(PCW cls, PCW text, DWORD style, int id, DWORD ex = 0) {
   HWND h = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0,
                            1, 1, mainw, (HMENU)(INT_PTR)id, inst, 0);
+  if (!h)
+    rc_log("UI", "Could not create control %d (Win32 %lu)", id, GetLastError());
   SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
   return h;
 }
@@ -70,6 +99,11 @@ static void place(HWND h, int x, int y, int w, int height) {
   MoveWindow(h, x, y, w > 1 ? w : 1, height > 1 ? height : 1, TRUE);
 }
 static void status_text(PCW text) { SetWindowTextW(status, text); }
+// Use only for fixed notices. The general UI status may also display result.
+static void notice(PCW text) {
+  rc_log("UI", "%ls", text);
+  status_text(text);
+}
 static BOOL CALLBACK apply_font(HWND h, LPARAM) {
   SendMessageW(h, WM_SETFONT,
                (WPARAM)((h == chat || h == compose) ? textfont : font), TRUE);
@@ -450,6 +484,7 @@ static void handle_gateway() {
     return;
   std::string state = gateway.state();
   if (state == "Gateway rejected the bot token.") {
+    rc_log("Auth", "Signing out after the Gateway rejected authentication");
     disconnectui();
     status_text(L"Discord Gateway rejected the bot token.");
     return;
@@ -602,10 +637,14 @@ static void demo_models() {
   SendMessageW(channellist, LB_SETCURSEL, 2, 0);
 }
 static void transfer_progress(size_t transferred, size_t total) {
+  rc_log("Transfer", "%s: %lu of %lu bytes (0 = unknown total)",
+         job == 17 ? "Upload" : "Download", (unsigned long)transferred,
+         (unsigned long)total);
   PostMessageW(mainw, TRANSFER, transferred, total);
 }
 
 static unsigned __stdcall worker_entry(void *) {
+  DWORD started = GetTickCount();
   success = false;
   authfailed = false;
   if (active == OFFLINE) {
@@ -705,7 +744,13 @@ static unsigned __stdcall worker_entry(void *) {
   if (success && job == 10)
     remove_message(action_id);
   wipe(message, sizeof message);
-  PostMessageW(mainw, DONE, 0, 0);
+  const char *outcome = authfailed ? "authentication rejected"
+                        : success  ? "completed"
+                                   : "failed";
+  rc_log("Worker", "%s: %s (%lu ms)", job_name(), outcome,
+         GetTickCount() - started);
+  if (!PostMessageW(mainw, DONE, 0, 0))
+    rc_log("Worker", "Could not post completion (Win32 %lu)", GetLastError());
   return 0;
 }
 static void startjob(int j) {
@@ -715,6 +760,7 @@ static void startjob(int j) {
   controls();
   layout();
   status_text(L"Working... ");
+  rc_log("Worker", "%s started in %s mode", job_name(), mode_name(active));
   worker_thread = (HANDLE)_beginthreadex(0, 0, worker_entry, 0, 0, 0);
   if (!worker_thread) {
     busy = false;
@@ -724,7 +770,7 @@ static void startjob(int j) {
     }
     controls();
     layout();
-    status_text(L"Could not start worker.");
+    notice(L"Could not start worker.");
   }
 }
 static void stop_oauth_listener() {
@@ -743,16 +789,17 @@ static void clear_oauth_attempt() {
 
 static void browser_signin(bool copy) {
   if (!oauth_waiting) {
+    rc_log("Auth", "Browser sign-in started");
     readedit(chedit, oauth_attempt.app, sizeof oauth_attempt.app);
     if (!idok(oauth_attempt.app)) {
-      status_text(L"Enter your Discord OAuth2 Application ID.");
+      notice(L"Enter your Discord OAuth2 Application ID.");
       return;
     }
     char challenge[44] = {};
     if (!rc_oauth_pkce(oauth_attempt.state, oauth_attempt.verifier,
                        challenge)) {
       oauth_attempt.clear();
-      status_text(L"Could not generate sign-in keys.");
+      notice(L"Could not generate sign-in keys.");
       return;
     }
     oauth_url =
@@ -767,8 +814,11 @@ static void browser_signin(bool copy) {
     oauth_listener.open();
     oauth_started = GetTickCount();
     oauth_waiting = true;
-    if (!SetTimer(mainw, AUTH_CALLBACK_TIMER, 150, 0))
+    if (!SetTimer(mainw, AUTH_CALLBACK_TIMER, 150, 0)) {
+      rc_log("Auth", "Could not start the browser callback timer (Win32 %lu)",
+             GetLastError());
       oauth_listener.close();
+    }
     controls();
     layout();
   }
@@ -776,16 +826,16 @@ static void browser_signin(bool copy) {
   toW(oauth_url.c_str(), url, sizeof url / sizeof url[0]);
   if (copy) {
     bool copied = copytext(url);
-    status_text(copied ? L"Link copied. Approve on Discord, then paste the "
-                         L"callback URL if needed."
-                       : L"Clipboard unavailable. Try Copy link again.");
+    notice(copied ? L"Link copied. Approve on Discord, then paste the "
+                      L"callback URL if needed."
+                  : L"Clipboard unavailable. Try Copy link again.");
   } else if ((INT_PTR)ShellExecuteW(mainw, L"open", url, 0, 0, SW_SHOWNORMAL) <=
              32) {
-    status_text(
+    notice(
         L"Browser unavailable. Use Copy link and open it on a modern device.");
   } else {
-    status_text(L"Sign in on Discord. Paste the callback URL here if it does "
-                L"not return.");
+    notice(L"Sign in on Discord. Paste the callback URL here if it does "
+           L"not return.");
   }
 }
 
@@ -794,20 +844,21 @@ static void finish_oauth(RcOAuthCallback callback) {
     clear_oauth_attempt();
     controls();
     layout();
-    status_text(L"Discord sign-in timed out. Start a new sign-in.");
+    notice(L"Discord sign-in timed out. Start a new sign-in.");
     return;
   }
   if (callback == RC_OAUTH_INVALID) {
-    status_text(L"Paste the full callback URL from this sign-in attempt.");
+    notice(L"Paste the full callback URL from this sign-in attempt.");
     return;
   }
   if (callback == RC_OAUTH_DENIED) {
     clear_oauth_attempt();
     controls();
     layout();
-    status_text(L"Discord sign-in was cancelled.");
+    notice(L"Discord sign-in was cancelled.");
     return;
   }
+  rc_log("Auth", "Browser callback accepted. Exchanging the authorization code");
   stop_oauth_listener();
   active = DISCORD_BROWSER;
   startjob(1);
@@ -815,6 +866,7 @@ static void finish_oauth(RcOAuthCallback callback) {
 
 static void connectui() {
   active = selected;
+  rc_log("Auth", "Connect requested in %s mode", mode_name(active));
   if (active == DISCORD_BROWSER) {
     if (!oauth_waiting)
       browser_signin(false);
@@ -834,8 +886,8 @@ static void connectui() {
     SetWindowTextW(keyedit, L"");
     if (!rc_session_token(oauth_input)) {
       wipe(oauth_input, sizeof oauth_input);
-      status_text(L"Enter a Discord session token (cookie value) with identify "
-                  L"access.");
+      notice(L"Enter a Discord session token (cookie value) with identify "
+             L"access.");
       return;
     }
   }
@@ -844,7 +896,7 @@ static void connectui() {
     SetWindowTextW(keyedit, L"");
     if (!rc_oauth_token(oauth_input)) {
       wipe(oauth_input, sizeof oauth_input);
-      status_text(L"Enter a Discord OAuth2 access token with identify access.");
+      notice(L"Enter a Discord OAuth2 access token with identify access.");
       return;
     }
   }
@@ -853,8 +905,8 @@ static void connectui() {
     readedit(keyedit, token, 256);
     SetWindowTextW(keyedit, L"");
     if (!secretok(token) || (channel[0] && !idok(channel))) {
-      status_text(L"Enter an official bot token; the optional channel ID must "
-                  L"be numeric.");
+      notice(L"Enter an official bot token; the optional channel ID must "
+             L"be numeric.");
       wipe(token, sizeof token);
       return;
     }
@@ -863,6 +915,7 @@ static void connectui() {
   startjob(1);
 }
 static void disconnectui() {
+  rc_log("Auth", "Disconnecting from %s mode", mode_name(active));
   gateway.stop();
   clear_oauth_attempt();
   oauth_session.clear();
@@ -937,13 +990,18 @@ static bool choose_file(bool save) {
   modal_action = true;
   bool ok = save ? GetSaveFileNameW(&dialog) != FALSE
                  : GetOpenFileNameW(&dialog) != FALSE;
+  if (!ok) {
+    DWORD error = CommDlgExtendedError();
+    rc_log("Transfer", "%s dialog %s (code %lu)", save ? "Save" : "Open",
+           error ? "failed" : "cancelled", error);
+  }
   modal_action = false;
   return ok;
 }
 
 static void send_file() {
   if (editing) {
-    status_text(L"Finish editing before sending a file.");
+    notice(L"Finish editing before sending a file.");
     return;
   }
   readedit(compose, message, sizeof message);
@@ -966,18 +1024,18 @@ static void action(int command) {
     return;
   }
   if (command == 205) {
+    rc_log("UI", "Reply or edit cancelled");
     clear_action();
     SetWindowTextW(compose, L"");
     return;
   }
   if (!select_message()) {
-    status_text(L"Select a message in Discord history first.");
+    notice(L"Select a message in Discord history first.");
     return;
   }
   RcMessage &m = messages[selected_message];
   if (command == 201) {
-    status_text(copytext(m.text) ? L"Message text copied."
-                                 : L"Clipboard unavailable.");
+    notice(copytext(m.text) ? L"Message text copied." : L"Clipboard unavailable.");
     return;
   }
   if (command == 202) {
@@ -991,11 +1049,11 @@ static void action(int command) {
     cat(url, m.id, 180);
     W text[180];
     toW(url, text, 180);
-    status_text(copytext(text) ? L"Message link copied."
-                               : L"Clipboard unavailable.");
+    notice(copytext(text) ? L"Message link copied." : L"Clipboard unavailable.");
     return;
   }
   if (command == 200) {
+    rc_log("UI", "Reply selected");
     clear_action();
     cp(reply_to, m.id, 32);
     W label[256] = L"Replying to ";
@@ -1007,16 +1065,17 @@ static void action(int command) {
   }
   if (command == 203 || command == 204) {
     if (!eq(m.author, account_id)) {
-      status_text(L"Edit and Delete are limited to this bot's own messages.");
+      notice(L"Edit and Delete are limited to this bot's own messages.");
       return;
     }
     if (command == 203) {
       if (!m.complete || wl(m.text) > 2000) {
-        status_text(L"This message cannot fit in the 2000-character editor.");
+        notice(L"This message cannot fit in the 2000-character editor.");
         return;
       }
       cp(target, m.id, 32);
       editing = true;
+      rc_log("UI", "Message edit started");
       reply_to[0] = 0;
       SetWindowTextW(compose, m.text);
       SetWindowTextW(sendbtn, L"Save");
@@ -1032,8 +1091,10 @@ static void action(int command) {
       modal_action = false;
       if (answer == IDYES)
         startjob(10);
-      else
+      else {
+        rc_log("UI", "Message deletion cancelled");
         handle_gateway();
+      }
     }
     return;
   }
@@ -1041,7 +1102,7 @@ static void action(int command) {
     // Use an editable native child dialog instead of interpreting compose text
     // as a command or silently modifying its draft.
     if (!emoji[0]) {
-      status_text(
+      notice(
           L"Set a reaction with Actions > Reaction emoji, then add/remove it.");
       return;
     }
@@ -1053,14 +1114,14 @@ static void action(int command) {
     startjob(command == 210 ? 14 : 15);
   } else if (command == 212) {
     if (!m.reference[0]) {
-      status_text(L"Select a reply to jump to its original message.");
+      notice(L"Select a reply to jump to its original message.");
       return;
     }
     cp(action_id, m.reference, 32);
     startjob(16);
   } else if (command == 214) {
     if (!m.attachment_url[0]) {
-      status_text(L"This message has no downloadable attachment.");
+      notice(L"This message has no downloadable attachment.");
       return;
     }
     cp(file_url, m.attachment_url, sizeof file_url);
@@ -1083,6 +1144,35 @@ static void sendui() {
   if (message[0])
     startjob(3);
 }
+
+static void open_diagnostic_log() {
+  PCW path = rc_log_path();
+  if (!path) {
+    MessageBoxW(mainw, L"Could not create a diagnostic log in Local AppData.",
+                L"RetroCord", MB_OK | MB_ICONERROR);
+    return;
+  }
+  rc_log("UI", "Open diagnostic log");
+  W editor[MAX_PATH];
+  const W executable[] = L"\\notepad.exe";
+  UINT length = GetSystemDirectoryW(editor, ARRAYSIZE(editor));
+  if (length && length + ARRAYSIZE(executable) <= ARRAYSIZE(editor)) {
+    wc(editor + length, executable, ARRAYSIZE(editor) - length);
+    W argument[MAX_PATH + 2] = L"\"";
+    wa(argument, path, ARRAYSIZE(argument));
+    wa(argument, L"\"", ARRAYSIZE(argument));
+    INT_PTR opened =
+        (INT_PTR)ShellExecuteW(mainw, L"open", editor, argument, 0, SW_SHOWNORMAL);
+    if (opened > 32)
+      return;
+    rc_log("UI", "Could not open the diagnostic log (ShellExecute %ld)",
+           (long)opened);
+  }
+  W detail[MAX_PATH + 64] = L"Could not open the diagnostic log.\r\n\r\n";
+  wa(detail, path, ARRAYSIZE(detail));
+  MessageBoxW(mainw, detail, L"RetroCord", MB_OK | MB_ICONERROR);
+}
+
 static void menus() {
   HMENU bar = CreateMenu(), view = CreatePopupMenu(),
         actions = CreatePopupMenu(), help = CreatePopupMenu();
@@ -1118,6 +1208,7 @@ static void menus() {
   AppendMenuW(view, MF_SEPARATOR, 0, 0);
   AppendMenuW(view, MF_STRING, 324, L"Use Message Content intent");
   AppendMenuW(view, MF_STRING, 325, L"Restart live connection");
+  AppendMenuW(help, MF_STRING, OPEN_DIAGNOSTIC_LOG, L"Open diagnostic log");
   AppendMenuW(help, MF_STRING, 330, L"About / keyboard shortcuts");
   AppendMenuW(bar, MF_POPUP, (UINT_PTR)view, L"View");
   AppendMenuW(bar, MF_POPUP, (UINT_PTR)actions, L"Actions");
@@ -1171,6 +1262,7 @@ static void reaction_dialog() {
 }
 static void setmode() {
   selected = (int)SendMessageW(mode, CB_GETCURSEL, 0, 0);
+  rc_log("UI", "Selected %s mode", mode_name(selected));
   SetWindowTextW(keyedit, L"");
   SetWindowTextW(chedit, L"");
   SetWindowTextW(GetDlgItem(mainw, 170), selected == DISCORD_BROWSER
@@ -1446,22 +1538,25 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       modal_action = false;
       if (answer == IDYES)
         send_file();
-      else
+      else {
+        rc_log("Transfer", "Dropped attachment was not confirmed");
         handle_gateway();
+      }
     } else if (!busy)
-      status_text(
-          L"Open a Discord text channel and drop one file up to 8 MiB.");
+      notice(L"Open a Discord text channel and drop one file up to 8 MiB.");
     return 0;
   }
   case WM_COMMAND: {
     int id = LOWORD(w), notify = HIWORD(w);
     if (id == 300) {
       show_servers = !show_servers;
+      rc_log("UI", "Sidebars %s", show_servers ? "shown" : "hidden");
       layout();
       return 0;
     }
     if (id == 301) {
       show_members = !show_members;
+      rc_log("UI", "Members pane %s", show_members ? "shown" : "hidden");
       layout();
       if (show_members && active == BOT)
         status_text(L"Members / next requires the Guild Members intent.");
@@ -1469,18 +1564,23 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (id >= 310 && id <= 312) {
       theme = id - 310;
+      const char *names[] = {"Classic Windows", "Dark", "Light"};
+      rc_log("UI", "Theme changed to %s", names[theme]);
       colors();
       return 0;
     }
     if (id >= 320 && id <= 323) {
       const int points[] = {10, 12, 14, 18};
       fontpoints = points[id - 320];
+      rc_log("UI", "Chat font changed to %d pt", fontpoints);
       setfont();
       layout();
       return 0;
     }
     if (id == 324) {
       content_intent = !content_intent;
+      rc_log("Gateway", "Message Content intent %s for the next connection",
+             content_intent ? "enabled" : "disabled");
       CheckMenuItem(GetSubMenu(GetMenu(h), 0), 324,
                     MF_BYCOMMAND |
                         (content_intent ? MF_CHECKED : MF_UNCHECKED));
@@ -1489,13 +1589,18 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     }
     if (id == 325 && connected && active == BOT && !busy) {
+      rc_log("Gateway", "Live connection restart requested");
       if (gateway.running()) {
         restart_gateway = true;
         gateway.stop();
         status_text(L"Restarting live connection...");
       } else if (!gateway.start(h, GATEWAY, token, content_intent)) {
-        status_text(L"Could not start live connection.");
+        notice(L"Could not start live connection.");
       }
+      return 0;
+    }
+    if (id == OPEN_DIAGNOSTIC_LOG) {
+      open_diagnostic_log();
       return 0;
     }
     if (id == 330) {
@@ -1520,7 +1625,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (id == 106 && busy) {
       rc_cancel();
-      status_text(L"Cancelling... DNS may need to finish first.");
+      notice(L"Cancelling... DNS may need to finish first.");
       return 0;
     }
     if (id == 100 && notify == CBN_SELCHANGE && !connected && !busy &&
@@ -1542,6 +1647,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (id == 120 && notify == LBN_SELCHANGE && connected) {
       int i = (int)SendMessageW(serverlist, LB_GETCURSEL, 0, 0);
       if (i >= 0 && i < guild_count) {
+        rc_log("UI", "Server selected");
         if (personal()) {
           SetWindowTextW(heading, guilds[i].name);
           W detail[128] = L"Server ID: ";
@@ -1579,6 +1685,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
           row >= (int)SendMessageW(channellist, LB_GETCOUNT, 0, 0))
         return 0;
       int i = channel_rows[row];
+      rc_log("UI", "Channel selected (type %d)", channels[i].type);
       if (channels[i].type == 4) {
         channels[i].folded = !channels[i].folded;
         fill_channels();
@@ -1591,8 +1698,8 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
       }
       if (!text_channel(channels[i].type)) {
-        status_text(L"This channel type is listed; voice/forum interaction is "
-                    L"not implemented.");
+        notice(L"This channel type is listed; voice/forum interaction is "
+               L"not implemented.");
         return 0;
       }
       cp(channel, channels[i].id, 32);
@@ -1624,7 +1731,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         clear_oauth_attempt();
         controls();
         layout();
-        status_text(L"Discord sign-in was cancelled.");
+        notice(L"Discord sign-in was cancelled.");
       } else if (id == 106 && connected)
         disconnectui();
       else if (id == 105 && connected && channel_ready)
@@ -1667,7 +1774,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (restart_gateway && !gateway.running() && connected && !closing) {
       restart_gateway = false;
       if (!gateway.start(h, GATEWAY, token, content_intent))
-        status_text(L"Could not start live connection.");
+        notice(L"Could not start live connection.");
     }
     handle_gateway();
     if (closing && !busy && !gateway.running())
@@ -1679,7 +1786,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         clear_oauth_attempt();
         controls();
         layout();
-        status_text(L"Discord sign-in timed out. Start a new sign-in.");
+        notice(L"Discord sign-in timed out. Start a new sign-in.");
       } else {
         RcOAuthCallback callback =
             oauth_listener.poll(oauth_attempt.state, oauth_attempt.code);
@@ -1698,7 +1805,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         startjob(19);
       } else if (oauth_session.expiry <= now) {
         disconnectui();
-        status_text(L"Discord sign-in expired. Sign in again.");
+        notice(L"Discord sign-in expired. Sign in again.");
       }
     }
     if (w == 1 && GetTickCount() - typing_started >= 8000) {
@@ -1719,6 +1826,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     }
     if (authfailed) {
+      rc_log("Auth", "Disconnecting after authentication rejection");
       W error[1024];
       wc(error, result, 1024);
       disconnectui();
@@ -1744,6 +1852,7 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (job == 1 || job == 20) {
       connected = true;
+      rc_log("Auth", "Connected in %s mode", mode_name(active));
       clear_action();
       if (active == OFFLINE) {
         channel_ready = true;
@@ -1758,7 +1867,9 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetWindowTextW(chat, L"Signed in to your Discord account.\r\n\r\n"
                              L"Select a server to see its membership details. "
                              L"Chat is available in Bot token mode.");
-        SetTimer(h, AUTH_EXPIRY_TIMER, 1000, 0);
+        if (!SetTimer(h, AUTH_EXPIRY_TIMER, 1000, 0))
+          rc_log("Auth", "Could not start the sign-in expiry timer (Win32 %lu)",
+                 GetLastError());
       } else {
         fill_servers();
         if (!gateway.start(h, GATEWAY, token, content_intent))
@@ -1833,12 +1944,13 @@ static LRESULT CALLBACK wnd(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_CLOSE:
+    rc_log("App", "Close requested");
     if (busy || gateway.running()) {
       closing = true;
       rc_cancel();
       gateway.stop();
       EnableWindow(h, FALSE);
-      status_text(L"Closing when the worker finishes (DNS may take longer).");
+      notice(L"Closing when the worker finishes (DNS may take longer).");
       return 0;
     }
     break;
@@ -1873,8 +1985,13 @@ int main(int argc, char **argv) {
     return 2;
   rc_fixture_transport(fixture_port, argv[3]);
 #endif
-  if (argc == 2 && eq(argv[1], "--self-test"))
-    return rc_crypto_selftest();
+  rc_log_initialize();
+  rc_log("App", "RetroCord 0.4 started");
+  if (argc == 2 && eq(argv[1], "--self-test")) {
+    int result = rc_crypto_selftest();
+    rc_log("App", "wolfSSL RNG self-test %s", result ? "failed" : "passed");
+    return result;
+  }
   inst = GetModuleHandleW(0);
   if (!sockinit())
     return 1;
@@ -1883,8 +2000,11 @@ int main(int argc, char **argv) {
   c.hInstance = inst;
   c.hCursor = LoadCursorW(0, IDC_ARROW);
   c.lpszClassName = L"RetroCordTLS01";
-  if (!RegisterClassW(&c))
+  if (!RegisterClassW(&c)) {
+    rc_log("App", "Could not register the main window (Win32 %lu)",
+           GetLastError());
     return 2;
+  }
   RECT work;
   if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
     work = RECT{0, 0, 640, 480};
@@ -1900,12 +2020,16 @@ int main(int argc, char **argv) {
                            L"RetroCord 0.4 - Native Discord client",
                            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, left, top,
                            width, height, 0, 0, inst, 0);
-  if (!h)
+  if (!h) {
+    rc_log("App", "Could not create the main window (Win32 %lu)", GetLastError());
     return 3;
+  }
+  rc_log("App", "Main window created (%d x %d)", width, height);
   ShowWindow(h, SW_SHOW);
   UpdateWindow(h);
   MSG m;
-  while (GetMessageW(&m, 0, 0, 0) > 0) {
+  BOOL message_result;
+  while ((message_result = GetMessageW(&m, 0, 0, 0)) > 0) {
     if (m.message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000)) {
       if (m.wParam == VK_RETURN) {
         sendui();
@@ -1937,6 +2061,9 @@ int main(int argc, char **argv) {
       DispatchMessageW(&m);
     }
   }
+  if (message_result == -1)
+    rc_log("App", "Message loop failed (Win32 %lu)", GetLastError());
   WSACleanup();
+  rc_log("App", "RetroCord exited");
   return 0;
 }

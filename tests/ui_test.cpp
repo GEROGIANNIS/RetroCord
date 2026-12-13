@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <shlobj.h>
 #include <string>
 #include "../src/oauth_protocol.hpp"
 #include <cstdio>
@@ -34,8 +35,12 @@ static BOOL CALLBACK find_window(HWND window, LPARAM argument) {
   }
   return TRUE;
 }
+static bool set_text(HWND control, const wchar_t *text) {
+  // The controls belong to the separate application process.
+  return SendMessageW(control, WM_SETTEXT, 0, (LPARAM)text) != FALSE;
+}
 static bool contains(HWND control, const wchar_t *expected) {
-  wchar_t text[8192];
+  wchar_t text[8192] = {};
   SendMessageW(control, WM_GETTEXT, 8192, (LPARAM)text);
   return std::wcsstr(text, expected) != 0;
 }
@@ -82,7 +87,7 @@ static bool resize(HWND app, int width, int height) {
 static int resize_chat(HWND app, HWND chat, HWND compose) {
   HWND send = GetDlgItem(app, 109), servers = GetDlgItem(app, 120),
        channels = GetDlgItem(app, 121), members = GetDlgItem(app, 122);
-  CHECK(SetWindowTextW(compose, L"Draft survives resizing"));
+  CHECK(set_text(compose, L"Draft survives resizing"));
   CHECK(resize(app, 460, 360));
   CHECK(fits(app, chat) && fits(app, compose) && fits(app, send));
   CHECK(fits(app, servers) && fits(app, channels));
@@ -116,7 +121,7 @@ static int resize_chat(HWND app, HWND chat, HWND compose) {
   CHECK(!IsZoomed(app) && fits(app, compose));
   CHECK(contains(compose, L"Draft survives resizing"));
   CHECK(resize(app, 640, 480));
-  CHECK(SetWindowTextW(compose, L""));
+  CHECK(set_text(compose, L""));
   std::puts("Native UI: compact and wide layouts, member pane, maximize, "
             "restore and draft retention passed");
   return 0;
@@ -168,6 +173,29 @@ static std::string clipboard_url(HWND owner) {
   return out;
 }
 
+static std::string diagnostic_log(DWORD process) {
+  wchar_t directory[MAX_PATH];
+  if (FAILED(SHGetFolderPathW(0, CSIDL_LOCAL_APPDATA, 0, SHGFP_TYPE_CURRENT,
+                              directory)))
+    return "";
+  std::wstring base = std::wstring(directory) + L"\\RetroCord\\";
+  const wchar_t *names[] = {L"RetroCord.previous.log", L"RetroCord.log"};
+  char prefix[32];
+  std::snprintf(prefix, sizeof prefix, " [%lu:", process);
+  std::string log;
+  for (const wchar_t *name : names) {
+    FILE *file = _wfopen((base + name).c_str(), L"rb");
+    if (!file)
+      continue;
+    char line[1024];
+    while (std::fgets(line, sizeof line, file))
+      if (std::strstr(line, prefix))
+        log += line;
+    std::fclose(file);
+  }
+  return log;
+}
+
 static int account_modes(HWND app) {
   HWND mode = GetDlgItem(app, 100), app_id = GetDlgItem(app, 102),
        key = GetDlgItem(app, 103), status = GetDlgItem(app, 112),
@@ -175,11 +203,11 @@ static int account_modes(HWND app) {
        chat = GetDlgItem(app, 107), compose = GetDlgItem(app, 108);
   SendMessageW(mode, CB_SETCURSEL, 3, 0);
   SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
-  SetWindowTextW(key, L"fixture.invalid-token");
+  CHECK(set_text(key, L"fixture.invalid-token"));
   SendMessageW(app, WM_COMMAND, 104, 0);
   CHECK(wait_text(status, L"Discord rejected"));
   CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
-  SetWindowTextW(key, L"fixture.pasted+token/=");
+  CHECK(set_text(key, L"fixture.pasted+token/="));
   SendMessageW(app, WM_COMMAND, 104, 0);
   CHECK(wait_text(account, L"FixtureAccount"));
   CHECK(wait_text(status, L"guilds scope"));
@@ -190,7 +218,7 @@ static int account_modes(HWND app) {
 
   SendMessageW(mode, CB_SETCURSEL, 2, 0);
   SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
-  SetWindowTextW(app_id, L"123456789012345678");
+  CHECK(set_text(app_id, L"123456789012345678"));
   SendMessageW(app, WM_COMMAND, 110, 0);
   CHECK(wait_text(status, L"Link copied"));
   std::string uri = clipboard_url(app);
@@ -199,8 +227,8 @@ static int account_modes(HWND app) {
   CHECK(s != std::string::npos && c != std::string::npos);
   std::string state = uri.substr(s + 7, 43), challenge = uri.substr(c + 16, 43);
   CHECK(state.size() == 43 && challenge.size() == 43 && state != challenge);
-  SetWindowTextW(
-      key, L"http://127.0.0.1:48731/oauth2/callback?state=wrong&code=fixture");
+  CHECK(set_text(
+      key, L"http://127.0.0.1:48731/oauth2/callback?state=wrong&code=fixture"));
   SendMessageW(app, WM_COMMAND, 104, 0);
   CHECK(wait_text(status, L"Paste the full callback URL"));
   CHECK(test_callback("?code=fixture_" + challenge + "&state=" + state +
@@ -227,7 +255,7 @@ static int account_modes(HWND app) {
                        uri.substr(c + 16, 43);
   wchar_t callback[1024];
   CHECK(MultiByteToWideChar(CP_UTF8, 0, manual.c_str(), -1, callback, 1024));
-  SetWindowTextW(key, callback);
+  CHECK(set_text(key, callback));
   SendMessageW(app, WM_COMMAND, 104, 0);
   CHECK(wait_text(status, L"Discord sign-in renewed"));
   SendMessageW(app, WM_COMMAND, 106, 0);
@@ -278,6 +306,8 @@ int main(int argc, char **argv) {
     CHECK((style & (WS_THICKFRAME | WS_MAXIMIZEBOX)) ==
           (WS_THICKFRAME | WS_MAXIMIZEBOX));
     CHECK(resize(app, 640, 480));
+    CHECK(GetMenuState(GetSubMenu(GetMenu(app), 2), 331, MF_BYCOMMAND) !=
+          (UINT)-1);
   }
   if (oauth) {
     CHECK(resize(app, 460, 360));
@@ -286,6 +316,22 @@ int main(int argc, char **argv) {
     PostMessageW(app, WM_CLOSE, 0, 0);
     CHECK(WaitForSingleObject(child.process.hProcess, 5000) == WAIT_OBJECT_0);
     child.window = 0;
+    std::string log = diagnostic_log(child.process.dwProcessId);
+    CHECK(log.find("GET OAuth authorization: HTTP 401") != std::string::npos);
+    CHECK(log.find("Connect: authentication rejected") != std::string::npos);
+    CHECK(log.find("Browser callback accepted") != std::string::npos);
+    CHECK(log.find("POST OAuth token exchange: HTTP 200") != std::string::npos);
+    CHECK(log.find("Refresh sign-in: completed") != std::string::npos);
+    CHECK(log.find("RetroCord exited") != std::string::npos);
+    CHECK(log.find("fixture.invalid-token") == std::string::npos);
+    CHECK(log.find("fixture.pasted+token/=") == std::string::npos);
+    CHECK(log.find("fixture_") == std::string::npos);
+    CHECK(log.find("FixtureAccount") == std::string::npos);
+    CHECK(log.find("Fixture Guild") == std::string::npos);
+    CHECK(log.find("123456789012345678") == std::string::npos);
+    CHECK(log.find("Authorization:") == std::string::npos);
+    CHECK(log.find("code=") == std::string::npos);
+    std::puts("Diagnostics: OAuth status and lifecycle logged without secrets");
     return 0;
   }
   CHECK(!IsWindowEnabled(compose));
@@ -322,7 +368,7 @@ int main(int argc, char **argv) {
               "toggles and theme/font commands passed");
   }
   const wchar_t *message = L"RetroCord offline Unicode \u03b1\u03b2 test";
-  SetWindowTextW(compose, message);
+  CHECK(set_text(compose, message));
   SendMessageW(app, WM_COMMAND, 109, 0);
   CHECK(wait_text(chat, message));
   CHECK(wait_text(status, L"Offline demo connected"));
@@ -334,8 +380,8 @@ int main(int argc, char **argv) {
     HWND mode = GetDlgItem(app, 100), key = GetDlgItem(app, 103);
     SendMessageW(mode, CB_SETCURSEL, 1, 0);
     SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
-    SetWindowTextW(key, L"test.invalid.no-secret");
-    SetWindowTextW(GetDlgItem(app, 102), L"invalid channel");
+    CHECK(set_text(key, L"test.invalid.no-secret"));
+    CHECK(set_text(GetDlgItem(app, 102), L"invalid channel"));
     SendMessageW(app, WM_COMMAND, 104, 0);
     CHECK(wait_text(status, L"Enter an official bot token"));
     CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
@@ -349,7 +395,15 @@ int main(int argc, char **argv) {
   std::printf("%s: ", preview ? "Freestanding preview" : "Release candidate");
   std::puts("Native UI: 640x480, offline connect/send Unicode/disconnect "
             "and close passed");
-  if (!preview)
+  if (!preview) {
+    std::string log = diagnostic_log(child.process.dwProcessId);
+    CHECK(log.find("Connected in Offline demo mode") != std::string::npos);
+    CHECK(log.find("Send message: completed") != std::string::npos);
+    CHECK(log.find("Enter an official bot token") != std::string::npos);
+    CHECK(log.find("test.invalid.no-secret") == std::string::npos);
+    CHECK(log.find("RetroCord offline Unicode") == std::string::npos);
     std::puts("Native UI: rejected credential clearing passed");
+    std::puts("Diagnostics: actions logged without draft text or credentials");
+  }
   return 0;
 }

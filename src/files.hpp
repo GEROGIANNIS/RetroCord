@@ -36,6 +36,8 @@ static bool upload_file(PC token, PC channel, PCW path, PC caption, PC reply,
   HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0,
                             OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
   if (file == INVALID_HANDLE_VALUE) {
+    rc_log("Transfer", "Could not open upload file (Win32 %lu)",
+           GetLastError());
     err(L"Could not open the selected file.");
     return false;
   }
@@ -47,6 +49,7 @@ static bool upload_file(PC token, PC channel, PCW path, PC caption, PC reply,
     return false;
   }
   DWORD expected = (DWORD)count.QuadPart, read = 0;
+  rc_log("Transfer", "Reading %lu bytes for upload", expected);
   std::unique_ptr<char[]> bytes(
       new (std::nothrow) char[expected ? expected : 1]);
   bool read_ok = bytes && ReadFile(file, bytes.get(), expected, &read, 0) &&
@@ -97,18 +100,23 @@ static bool download_file(PC url, PCW path, RcTransferProgress progress) {
   HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_NEW,
                             FILE_ATTRIBUTE_NORMAL, 0);
   if (file == INVALID_HANDLE_VALUE) {
+    rc_log("Transfer", "Could not create download file (Win32 %lu)",
+           GetLastError());
     err(L"Could not create the file. Choose an unused filename.");
     return false;
   }
   DWORD written = 0;
-  bool ok =
-      WriteFile(file, bytes.get(), (DWORD)size, &written, 0) && written == size;
+  bool ok = WriteFile(file, bytes.get(), (DWORD)size, &written, 0) != FALSE;
+  if (!ok)
+    rc_log("Transfer", "Could not write download file (Win32 %lu)",
+           GetLastError());
   CloseHandle(file);
-  if (!ok) {
+  if (!ok || written != size) {
     DeleteFileW(path);
     err(L"Could not save the complete attachment.");
     return false;
   }
+  rc_log("Transfer", "Saved %lu bytes", (unsigned long)size);
   err(L"Attachment saved.");
   return true;
 }

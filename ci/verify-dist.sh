@@ -28,7 +28,7 @@ unzip -q RetroCord-0.4-source.zip -d "$scratch/source"
 tar -tzf "$scratch/source/wolfSSL-source.tar.gz" > "$scratch/wolfssl-files.txt"
 tar -tzf "$scratch/source/RetroCord-source.tar.gz" > "$scratch/source-files.txt"
 grep -Fxq 'wolfssl/COPYING' "$scratch/wolfssl-files.txt"
-for path in src/client.cpp src/tls.cpp src/gateway.hpp src/files.hpp ci/build.sh LICENSE; do
+for path in src/client.cpp src/tls.cpp src/gateway.hpp src/files.hpp src/diagnostics.cpp src/diagnostics.hpp ci/build.sh LICENSE; do
  grep -Fxq "$path" "$scratch/source-files.txt"
 done
 if grep -Eq '^(references|build|dist)/' "$scratch/source-files.txt"; then

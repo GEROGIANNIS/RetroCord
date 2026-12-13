@@ -27,6 +27,12 @@ For personal sign-in, use **Discord email (browser)** or **OAuth2 access token**
 
 Resize the window by dragging its border or use **Maximize**. At narrow widths, servers and channels stack. The optional members pane returns when the window is wide enough.
 
+## Diagnostic log
+
+Choose **Help → Open diagnostic log** to open the current log in Notepad. Look for `RetroCord\RetroCord.log` inside your Windows Local AppData folder if RetroCord exits before you can open the menu. On Windows 7 and later this is usually `%LOCALAPPDATA%\RetroCord\RetroCord.log`. On XP it is usually `%USERPROFILE%\Local Settings\Application Data\RetroCord\RetroCord.log`.
+
+The log records UTC timestamps, app actions, sign-in stages, DNS and TLS results, HTTP status codes, Gateway activity, and file transfer progress. After a failed login, check the `[Auth]`, `[REST]`, `[Transport]`, and `[Gateway]` entries around the attempt. The app keeps one previous log named `RetroCord.previous.log` and rotates the current log at 1 MiB. Credentials, OAuth callback URLs and codes, account and server details, message text, and attachment names and contents are excluded.
+
 ## Build and verification
 
 Use Ubuntu 22.04 and the pinned MinGW **10.3.0 Win32-thread** packages in [ci/toolchain.env](ci/toolchain.env). Newer MinGW runtimes may introduce unsupported imports even with `_WIN32_WINNT=0x0501`. See [BUILDING](docs/BUILDING.md) for exact commands.

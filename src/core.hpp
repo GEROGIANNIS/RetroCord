@@ -1,6 +1,9 @@
 #pragma once
 #include "json.hpp"
 #include "win.hpp"
+#ifdef RC_WOLFSSL
+#include "diagnostics.hpp"
+#endif
 static void wipe(void *p, unsigned n) {
   volatile unsigned char *b = (volatile unsigned char *)p;
   while (n--)
@@ -184,7 +187,14 @@ static char raw[RAW];
 static char payload[50000];
 static W result[65536];
 static bool authfailed = false;
-static void err(PCW s) { wc(result, s, 65536); }
+// Status text here is fixed by the caller. Rendered response data takes a
+// different path through result and is never written to diagnostics.
+static void err(PCW s) {
+  wc(result, s, 65536);
+#ifdef RC_WOLFSSL
+  rc_log("Status", "%ls", s);
+#endif
+}
 #ifdef RC_WOLFSSL
 extern "C" void rc_cancel();
 extern "C" void rc_reset_cancel();
@@ -387,7 +397,10 @@ static bool sendmsg(PC token, PC id, PC msg) {
 static bool sockinit() {
 #ifdef RC_WOLFSSL
   WSADATA data;
-  return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  int error = WSAStartup(MAKEWORD(2, 2), &data);
+  if (error)
+    rc_log("App", "Winsock startup failed (Winsock %d)", error);
+  return error == 0;
 #else
   static union {
     unsigned long align;

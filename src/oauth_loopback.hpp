@@ -1,4 +1,5 @@
 #pragma once
+#include "diagnostics.hpp"
 #include "oauth_protocol.hpp"
 #include "win.hpp"
 #include <cstdio>
@@ -74,8 +75,11 @@ public:
   bool open() {
     close();
     listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener_ == INVALID_SOCKET)
+    if (listener_ == INVALID_SOCKET) {
+      rc_log("Auth", "Could not create the callback socket (Winsock %d)",
+             WSAGetLastError());
       return false;
+    }
     sockaddr_in local = {};
     local.sin_family = AF_INET;
     local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -87,9 +91,13 @@ public:
     if (!nonblocking(listener_) ||
         bind(listener_, (const sockaddr *)&local, sizeof local) ||
         listen(listener_, 2)) {
+      rc_log("Auth", "Could not listen for the browser callback (Winsock %d)",
+             WSAGetLastError());
       close();
       return false;
     }
+    rc_log("Auth", "Listening for the browser callback on loopback port %u",
+           (unsigned)RC_OAUTH_PORT);
     return true;
   }
 
@@ -110,12 +118,15 @@ public:
         return RC_OAUTH_INVALID;
       accepted_ = GetTickCount();
       if (!nonblocking(peer_)) {
+        rc_log("Auth", "Could not read the callback connection (Winsock %d)",
+               WSAGetLastError());
         close_peer();
         return RC_OAUTH_INVALID;
       }
     }
     if (GetTickCount() - accepted_ >= 2000 ||
         used_ >= (int)sizeof header_ - 1) {
+      rc_log("Auth", "Browser callback was incomplete or too large");
       close_peer();
       return RC_OAUTH_INVALID;
     }
@@ -126,6 +137,7 @@ public:
       return RC_OAUTH_INVALID;
     }
     if (memchr(header_ + used_, 0, read)) {
+      rc_log("Auth", "Browser callback contained invalid request data");
       close_peer();
       return RC_OAUTH_INVALID;
     }
@@ -139,6 +151,8 @@ public:
                                  ? rc_oauth_callback(url, state, code)
                                  : RC_OAUTH_INVALID;
     SecureZeroMemory(url, sizeof url);
+    if (result == RC_OAUTH_INVALID)
+      rc_log("Auth", "Rejected callback request or mismatched OAuth state");
     const char *body = result == RC_OAUTH_CODE
                            ? "Discord returned to RetroCord. You can close "
                              "this tab and check the app."

@@ -1,4 +1,5 @@
 #pragma once
+#include "diagnostics.hpp"
 #include "win.hpp"
 #include "json.hpp"
 #include "websocket.hpp"
@@ -37,6 +38,7 @@ class RcGateway {
   static unsigned __stdcall entry(void *p) { return ((RcGateway *)p)->run(); }
   bool stopping() { return InterlockedCompareExchange(&stop_, 0, 0) != 0; }
   void status(const char *text) {
+    rc_log("Gateway", "%s", text);
     EnterCriticalSection(&lock_);
     status_ = text;
     signal_locked();
@@ -47,6 +49,11 @@ class RcGateway {
     while (!stopping() && GetTickCount() - start < ms)
       Sleep(50);
     return !stopping();
+  }
+  bool backoff(unsigned failures) {
+    DWORD ms = 1000u << (failures > 5 ? 5 : failures - 1);
+    rc_log("Gateway", "Retry attempt %u in %lu ms", failures, ms);
+    return delay(ms);
   }
   static int field(const std::string &s, RcJsonToken *t, int count, int root,
                    const char *name) {
@@ -99,14 +106,22 @@ class RcGateway {
   }
   void queue(const std::string &type, const std::string &data) {
     EnterCriticalSection(&lock_);
-    if (events_.size() == 16 || data.size() > 65536)
+    bool dropped = events_.size() == 16 || data.size() > 65536;
+    bool overflow = dropped && !lost_;
+    if (dropped)
       lost_ = true;
     else
       events_.push_back(RcGatewayEvent{type, data});
     signal_locked();
     LeaveCriticalSection(&lock_);
+    if (overflow)
+      rc_log("Gateway", "Dispatch queue limit reached. History may need a refresh");
+    if (!dropped)
+      rc_log("Gateway", "Dispatch %s", type.c_str());
   }
   unsigned run() {
+    rc_log("Gateway", "Worker started with Message Content intent %s",
+           content_ ? "enabled" : "disabled");
     std::string session, seq, resume_host = "gateway.discord.gg";
     RcJsonToken *tokens = new RcJsonToken[16000];
     unsigned failures = 0;
@@ -119,7 +134,7 @@ class RcGateway {
       if (!socket) {
         status("Gateway verified connection failed; retrying.");
         ++failures;
-        if (!delay(1000u << (failures > 5 ? 5 : failures - 1)))
+        if (!backoff(failures))
           break;
         continue;
       }
@@ -140,6 +155,7 @@ class RcGateway {
           }
           if (!send(socket, sequence_json(seq)))
             break;
+          rc_log("Gateway", "Heartbeat sent");
           acked = false;
           next_heartbeat = GetTickCount() + interval;
         }
@@ -175,6 +191,7 @@ class RcGateway {
             unsigned code = body.size() < 2 ? 1000
                                             : ((unsigned char)body[0] << 8) |
                                                   (unsigned char)body[1];
+            rc_log("Gateway", "Received WebSocket close code %u", code);
             if (code == 4004 || code == 4010 || code == 4011 || code == 4012 ||
                 code == 4013 || code == 4014) {
               status(code == 4014 ? "Gateway intent not enabled. Enable it in "
@@ -234,6 +251,7 @@ class RcGateway {
             }
             hello = true;
             interval = (DWORD)heartbeat;
+            rc_log("Gateway", "Hello received (heartbeat every %lu ms)", interval);
             // System cryptographic RNG supplies the first-heartbeat jitter.
             unsigned random = 0;
             if (!rc_ws_random(socket, &random)) {
@@ -266,22 +284,28 @@ class RcGateway {
             }
             bool sent = send(socket, identify);
             SecureZeroMemory(&identify[0], identify.size());
+            rc_log("Gateway", "%s %s", session.empty() ? "Identify" : "Resume",
+                   sent ? "sent" : "failed");
             if (!sent) {
               reconnect = false;
               break;
             }
-          } else if (opcode == 11)
+          } else if (opcode == 11) {
             acked = true;
-          else if (opcode == 1) {
+            rc_log("Gateway", "Heartbeat acknowledged");
+          } else if (opcode == 1) {
             if (!send(socket, sequence_json(seq))) {
               reconnect = false;
               break;
             }
             acked = false;
+            rc_log("Gateway", "Heartbeat sent on server request");
           } else if (opcode == 7) {
+            rc_log("Gateway", "Server requested reconnect");
             reconnect = false;
             break;
           } else if (opcode == 9) {
+            rc_log("Gateway", "Server reported an invalid session");
             if (d < 0 || !(body.compare(tokens[d].a, tokens[d].b - tokens[d].a,
                                         "true") == 0)) {
               session.clear();
@@ -352,7 +376,7 @@ class RcGateway {
       ++failures;
       if (!stopping()) {
         status("Gateway disconnected; reconnecting.");
-        if (!delay(1000u << (failures > 5 ? 5 : failures - 1)))
+        if (!backoff(failures))
           break;
       }
     }
@@ -362,6 +386,7 @@ class RcGateway {
       status("Gateway stopped");
     else if (failures >= 10)
       status("Gateway reconnect limit reached. Reconnect manually.");
+    rc_log("Gateway", "Worker exited");
     InterlockedExchange(&alive_, 0);
     PostMessageW(window_, notification_, 0, 0);
     return 0;
@@ -406,6 +431,7 @@ public:
     rc_ws_reset();
     thread_ = (HANDLE)_beginthreadex(0, 0, entry, this, 0, 0);
     if (!thread_) {
+      rc_log("Gateway", "Could not start the Gateway worker");
       InterlockedExchange(&alive_, 0);
       SecureZeroMemory(credential_, sizeof credential_);
       return false;

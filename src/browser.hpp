@@ -71,6 +71,7 @@ static bool api_method(PC method, PC path, PC token, PC body = 0) {
     if (jinit(raw)) {
       int code = jint(field(0, "code"), -1);
       if (code >= 0) {
+        rc_log("REST", "Discord error code %d", code);
         number(num, code);
         toW(num, wide, 32);
         wa(result, L" (Discord code ", 65536);

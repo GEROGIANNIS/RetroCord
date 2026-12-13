@@ -41,7 +41,7 @@ link=(-Wl,--no-insert-timestamp,-T,build/legacy-pe.ld -static -static-libgcc -st
 for mode in release debug; do
  stage="dist/$mode"; mkdir -p "$stage"
  if [[ $mode == release ]]; then optimize=(-Os -s); else optimize=(-Og -g3); fi
- "$CROSS-g++" "${common[@]}" "${optimize[@]}" src/client.cpp src/tls.cpp -mwindows "${link[@]}" -o "$stage/RetroCord.exe"
+ "$CROSS-g++" "${common[@]}" "${optimize[@]}" src/client.cpp src/tls.cpp src/diagnostics.cpp -mwindows "${link[@]}" -o "$stage/RetroCord.exe"
  bash ci/audit-pe.sh "$stage/RetroCord.exe" "$stage"
  cp trust/trust.pem "$stage/trust.pem"
  cp README.md MVP.md ROADMAP.md CHANGELOG.md SECURITY.md LICENSE COPYING VALIDATION.txt todo.md "$stage/"
@@ -75,10 +75,10 @@ rm -f dist/RetroCord-0.4-source.zip
 (cd dist/source; zip -q -r ../RetroCord-0.4-source.zip .)
 (cd dist; sha256sum RetroCord-0.4-{release,debug,source}.zip > SHA256SUMS)
 # Dedicated transport test binary has the only host/port/trust override.
-"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST tests/tls_probe.cpp src/tls.cpp "${link[@]}" -o build/tests/tls-probe.exe
-"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST tests/gateway_test.cpp src/tls.cpp "${link[@]}" -o build/tests/gateway-test.exe
-"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST -DRC_OAUTH_TEST src/client.cpp src/tls.cpp -mwindows "${link[@]}" -o build/tests/oauth-fixture.exe
+"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST tests/tls_probe.cpp src/tls.cpp src/diagnostics.cpp "${link[@]}" -o build/tests/tls-probe.exe
+"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST tests/gateway_test.cpp src/tls.cpp src/diagnostics.cpp "${link[@]}" -o build/tests/gateway-test.exe
+"$CROSS-g++" "${common[@]}" -Os -DRC_TLS_TEST -DRC_OAUTH_TEST src/client.cpp src/tls.cpp src/diagnostics.cpp -mwindows "${link[@]}" -o build/tests/oauth-fixture.exe
 cp trust/trust.pem build/tests/trust.pem
-"$CROSS-g++" -std=c++11 -Os -static tests/ui_test.cpp -luser32 -lws2_32 -o build/tests/ui-test.exe
-"$CROSS-g++" -std=c++11 -Os -static tests/core_test.cpp -luser32 -lws2_32 -o build/tests/core-test.exe
+"$CROSS-g++" -std=c++11 -Os -static tests/ui_test.cpp -luser32 -lws2_32 -lshell32 -o build/tests/ui-test.exe
+"$CROSS-g++" -std=c++11 -Os -static tests/core_test.cpp src/diagnostics.cpp -luser32 -lws2_32 -lshell32 -o build/tests/core-test.exe
 printf 'Release, debug and companion source ZIPs are in dist/.\n'
