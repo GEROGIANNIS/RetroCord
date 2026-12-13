@@ -38,6 +38,10 @@ int main() {
   assert(rc_oauth_token("a.b+c/z=="));
   assert(!rc_oauth_token("=abc") && !rc_oauth_token("a=b") &&
          !rc_oauth_token("header\r\nvalue"));
+  assert(rc_session_token("MTIxMjM0NTY3ODk4MDEyMzQ1.abcdefg_HI-") &&
+         rc_session_token("ab=c=d"));
+  assert(!rc_session_token("") && !rc_session_token("=") &&
+         !rc_session_token("token with space") && !rc_session_token("a\rb"));
   assert(rc_url_encode("http://127.0.0.1:48731/oauth2/callback") ==
          "http%3A%2F%2F127.0.0.1%3A48731%2Foauth2%2Fcallback");
   std::puts(

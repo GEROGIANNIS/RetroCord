@@ -34,6 +34,26 @@ inline bool rc_oauth_token(const char *token) {
   return true;
 }
 
+// A session cookie value is accepted on the user endpoints. Keep the same
+// bounded alphabet as an OAuth2 token so it stays safe inside a request
+// header, but allow padding anywhere after the first character.
+inline bool rc_session_token(const char *token) {
+  if (!token || !*token)
+    return false;
+  size_t n = 0;
+  for (; *token; ++token) {
+    if (++n > RC_OAUTH_SECRET_LIMIT)
+      return false;
+    unsigned char c = *token;
+    if (c == '=') {
+      if (n == 1)
+        return false;
+    } else if (!(rc_url_unreserved(c) || c == '+' || c == '/'))
+      return false;
+  }
+  return true;
+}
+
 inline void rc_url_append(std::string &encoded, const char *value) {
   static const char hex[] = "0123456789ABCDEF";
   for (; *value; ++value) {

@@ -457,12 +457,13 @@ extern "C" int rc_https(const char *path, const char *token, const char *post,
   return rc_request(post ? "POST" : "GET", path, token, post, out, cap,
                     diagnostic, dc);
 }
-// Keep bearer credentials on the two documented identity endpoints.
+// Keep bearer credentials on the documented identity endpoints. The user
+// prefix covers the session-token identity and membership calls.
 extern "C" int rc_oauth_get(const char *path, const char *access, char *out,
                             int cap, char *diagnostic, int dc) {
-  const char guilds[] = "/api/v10/users/@me/guilds?";
+  const char user[] = "/api/v10/users/@me";
   if (!path || (strcmp(path, "/api/v10/oauth2/@me") &&
-                strncmp(path, guilds, sizeof guilds - 1)))
+                strncmp(path, user, sizeof user - 1)))
     return fail(diagnostic, dc, "Unsupported OAuth resource");
   return request("GET", path, access, 0, out, cap, diagnostic, dc, 0, 0, 0, 0,
                  true);

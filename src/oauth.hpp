@@ -128,6 +128,39 @@ static bool oauth_authorization(RcOAuthSession &candidate, PC expected_app,
   return true;
 }
 
+// Discord session cookies carry no published scope or expiry, so the session
+// timer uses a bounded local lifetime (24 hours in 100-nanosecond ticks) and
+// asks the user to sign in again when it elapses.
+static const ULONGLONG RC_SESSION_LIFETIME = 864000000000ULL;
+
+// A session token is a Discord cookie value rather than an OAuth2 credential.
+// Discord returns no scope or expiry for it, so the identity call is checked on
+// the user endpoint and the account is accepted only when it is a user.
+static bool oauth_session_identity(RcOAuthSession &candidate) {
+  if (!oauth_get("/api/v10/users/@me", candidate.access))
+    return false;
+  if (!jinit(raw)) {
+    err(L"Invalid Discord identity response.");
+    return false;
+  }
+  char identity[32];
+  if (!jid(field(0, "id"), identity) || jtrue(field(0, "bot"))) {
+    err(L"Expected a Discord user account for this session token.");
+    return false;
+  }
+  cp(candidate.user, identity, sizeof candidate.user);
+  jstr(field(0, "global_name"), candidate.username, 256);
+  if (!candidate.username[0])
+    jstr(field(0, "username"), candidate.username, 256);
+  if (!candidate.username[0]) {
+    err(L"Discord did not return an account name.");
+    return false;
+  }
+  candidate.guild_scope = true;
+  candidate.expiry = oauth_now() + RC_SESSION_LIFETIME;
+  return true;
+}
+
 static bool oauth_servers(const RcOAuthSession &session) {
   if (!session.guild_scope) {
     err(L"Signed in. The guilds scope is required to list your servers.");
@@ -209,6 +242,30 @@ static bool oauth_login(RcOAuthSession &session, RcOAuthAttempt &attempt,
     ok = oauth_authorization(candidate, 0, 0);
   }
   attempt.clear();
+  wipe(pasted_token, RC_OAUTH_SECRET_LIMIT + 1);
+  if (ok) {
+    session = candidate;
+    if (!oauth_servers(session) && !authfailed)
+      err(L"Signed in. Use Reload servers to retry the server list.");
+    ok = !authfailed;
+  }
+  candidate.clear();
+  if (!ok)
+    session.clear();
+  return ok;
+}
+
+// Session-token sign-in. The pasted cookie value is checked, verified against
+// the user endpoint and then cleared from the caller's buffer.
+static bool oauth_session_login(RcOAuthSession &session, char *pasted_token) {
+  RcOAuthSession candidate = {};
+  bool ok = rc_session_token(pasted_token);
+  if (!ok)
+    err(L"Enter a Discord session token (cookie value) with identify access.");
+  else {
+    cp(candidate.access, pasted_token, sizeof candidate.access);
+    ok = oauth_session_identity(candidate);
+  }
   wipe(pasted_token, RC_OAUTH_SECRET_LIMIT + 1);
   if (ok) {
     session = candidate;
