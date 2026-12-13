@@ -348,8 +348,15 @@ static bool valid_request(const char *path, const char *token, bool bearer) {
   for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
     if (*p <= 32 || *p >= 127 || *p == '#' || *p == '\\')
       return false;
-  if (bearer)
+ if (bearer) {
+    // Session tokens (cookie values) are used on /api/v10/users/@me endpoints
+    // and allow '=' anywhere after the first character. OAuth2 tokens only
+    // allow '=' as trailing padding.
+    const char user_prefix[] = "/api/v10/users/@me";
+    if (strncmp(path, user_prefix, sizeof user_prefix - 1) == 0)
+      return rc_session_token(token);
     return rc_oauth_token(token);
+  }
   for (const char *p = token; *p; ++p)
     if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
           (*p >= '0' && *p <= '9') || *p == '.' || *p == '_' || *p == '-'))

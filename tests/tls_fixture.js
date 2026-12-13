@@ -202,6 +202,18 @@ const oauth = tls.createServer({
             });
         }
         const access = auth && auth[1].trim();
+        const memberships = header.startsWith(
+            'GET /api/v10/users/@me/guilds?limit=200 HTTP/1.1');
+        const guilds = [{id: '323456789012345678', name: 'Fixture Guild'}];
+        if (access === 'fixture.accepted-cookie') {
+            if (header.startsWith('GET /api/v10/users/@me HTTP/1.1'))
+                return response('200 OK', {
+                    id: '223456789012345678', username: 'FixtureSession'
+                });
+            if (memberships)
+                return response('200 OK', guilds);
+            return response('403 Forbidden', {});
+        }
         if (!['fixture.pasted+token/=', 'fixture_browser', 'fixture_refreshed'].includes(access))
             return response('401 Unauthorized', {});
         if (header.startsWith('GET /api/v10/oauth2/@me HTTP/1.1')) {
@@ -212,9 +224,8 @@ const oauth = tls.createServer({
                 expires: new Date(Date.now() + (access === 'fixture_browser' ? 25000 : 3600000)).toISOString()
             });
         }
-        if (header.startsWith('GET /api/v10/users/@me/guilds?limit=200 HTTP/1.1') &&
-            access !== 'fixture.pasted+token/=')
-            return response('200 OK', [{id: '323456789012345678', name: 'Fixture Guild'}]);
+        if (memberships && access !== 'fixture.pasted+token/=')
+            return response('200 OK', guilds);
         response('403 Forbidden', {});
     });
 });

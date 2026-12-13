@@ -208,6 +208,20 @@ static int account_modes(HWND app) {
   CHECK(wait_text(status, L"Discord rejected the session cookie (HTTP 401)"));
   CHECK(contains(chat, L"Choose Discord email (browser) to sign in."));
   CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
+  CHECK(set_text(key, L"fixture.accepted-cookie"));
+  SendMessageW(app, WM_COMMAND, 104, 0);
+  CHECK(wait_text(account, L"FixtureSession"));
+  CHECK(wait_text(status, L"Signed in. Select a server"));
+  CHECK(SendMessageW(key, WM_GETTEXTLENGTH, 0, 0) == 0);
+  CHECK(SendMessageW(servers, LB_GETCOUNT, 0, 0) == 1);
+  SendMessageW(app, WM_COMMAND, 125, 0);
+  CHECK(wait_text(status, L"Server memberships refreshed."));
+  CHECK(SendMessageW(servers, LB_GETCOUNT, 0, 0) == 1);
+  SendMessageW(app, WM_COMMAND, 106, 0);
+  CHECK(wait_text(status, L"Disconnected"));
+  CHECK(SendMessageW(servers, LB_GETCOUNT, 0, 0) == 0);
+  std::puts("Session token UI: rejection, sign-in, membership reload and "
+            "sign-out passed");
 
   SendMessageW(mode, CB_SETCURSEL, 3, 0);
   SendMessageW(app, WM_COMMAND, MAKEWPARAM(100, CBN_SELCHANGE), (LPARAM)mode);
@@ -326,6 +340,9 @@ int main(int argc, char **argv) {
     CHECK(log.find("GET User identity: HTTP 401") != std::string::npos);
     CHECK(log.find("Discord rejected the session cookie (HTTP 401)") !=
           std::string::npos);
+    CHECK(log.find("GET User identity: HTTP 200") != std::string::npos);
+    CHECK(log.find("Connected in Session token (cookie) mode") !=
+          std::string::npos);
     CHECK(log.find("GET OAuth authorization: HTTP 401") != std::string::npos);
     CHECK(log.find("Connect: authentication rejected") != std::string::npos);
     CHECK(log.find("Browser callback accepted") != std::string::npos);
@@ -333,6 +350,8 @@ int main(int argc, char **argv) {
     CHECK(log.find("Refresh sign-in: completed") != std::string::npos);
     CHECK(log.find("RetroCord exited") != std::string::npos);
     CHECK(log.find("fixture.rejected-cookie") == std::string::npos);
+    CHECK(log.find("fixture.accepted-cookie") == std::string::npos);
+    CHECK(log.find("FixtureSession") == std::string::npos);
     CHECK(log.find("fixture.invalid-token") == std::string::npos);
     CHECK(log.find("fixture.pasted+token/=") == std::string::npos);
     CHECK(log.find("fixture_") == std::string::npos);
